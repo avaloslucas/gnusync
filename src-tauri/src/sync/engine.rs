@@ -17,7 +17,8 @@ pub struct EngineRunOptions {
     pub force_bypass_max_delete: bool,
     /// Fuerza modo "Fusionar sin borrar nada" (doble copy --update)
     pub safe_merge_only: bool,
-    pub reduced_transfers: bool,
+    /// Cuando la cuenta usa credenciales OAuth propias (API Propia), habilita pacer rápido.
+    pub using_custom_oauth: bool,
 }
 
 impl Default for EngineRunOptions {
@@ -27,7 +28,7 @@ impl Default for EngineRunOptions {
             force_resync: false,
             force_bypass_max_delete: false,
             safe_merge_only: false,
-            reduced_transfers: false,
+            using_custom_oauth: false,
         }
     }
 }
@@ -305,6 +306,7 @@ fn build_bisync_args(
         "--conflict-suffix".to_string(),
         "conflict-{DateOnly}".to_string(),
         "--recover".to_string(),
+        "--resilient".to_string(),
         "--max-lock".to_string(),
         "2m".to_string(),
         "--create-empty-src-dirs".to_string(),
@@ -438,15 +440,12 @@ fn append_common_drive_and_perf_flags(
     opts: &EngineRunOptions,
     is_mock: bool,
 ) {
-    let transfers = if opts.reduced_transfers {
-        1
-    } else {
-        settings.transfers.clamp(1, 16)
-    };
+    let transfers = settings.transfers.clamp(1, 16);
+    let checkers = settings.checkers.max(transfers * 2).clamp(8, 32);
     args.push("--transfers".to_string());
     args.push(transfers.to_string());
     args.push("--checkers".to_string());
-    args.push(settings.checkers.clamp(1, 32).to_string());
+    args.push(checkers.to_string());
 
     if let Some(bw) = settings
         .bandwidth_limit
@@ -459,10 +458,19 @@ fn append_common_drive_and_perf_flags(
     }
 
     if !is_mock {
+        args.push("--fast-list".to_string());
         args.push("--drive-skip-gdocs".to_string());
         args.push("--drive-use-trash=true".to_string());
         args.push("--drive-chunk-size".to_string());
         args.push(settings.drive_chunk_size.clone());
+        args.push("--drive-upload-cutoff".to_string());
+        args.push(settings.drive_chunk_size.clone());
+        if opts.using_custom_oauth {
+            args.push("--drive-pacer-min-sleep".to_string());
+            args.push("10ms".to_string());
+            args.push("--drive-pacer-burst".to_string());
+            args.push("200".to_string());
+        }
     }
 }
 

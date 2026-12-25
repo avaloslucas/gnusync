@@ -600,14 +600,14 @@ export function SettingsView({
             </select>
           </div>
           <div>
-            <label className="block font-medium mb-1">Transferencias paralelas</label>
+            <label className="block font-medium mb-1">Transferencias paralelas (rec. 8)</label>
             <input
               type="number"
               min={1}
               max={16}
               value={draft.transfers}
               onChange={(e) =>
-                setDraft({ ...draft, transfers: Number(e.target.value) || 4 })
+                setDraft({ ...draft, transfers: Number(e.target.value) || 8 })
               }
               className="icloud-input text-xs"
             />

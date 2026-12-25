@@ -1311,9 +1311,12 @@ impl SyncCoordinator {
             }
         }
 
-        let reduced_transfers = {
-            let inner = self.inner.lock().await;
-            inner.context.on_battery
+        let using_custom_oauth = {
+            let cfg = self.config.read().await;
+            cfg.account
+                .as_ref()
+                .map(|a| a.using_custom_oauth)
+                .unwrap_or(false)
         };
 
         let opts = EngineRunOptions {
@@ -1321,7 +1324,7 @@ impl SyncCoordinator {
             force_resync,
             force_bypass_max_delete,
             safe_merge_only,
-            reduced_transfers,
+            using_custom_oauth,
         };
 
         let ui_sink = self.ui_sink.read().await.clone();
@@ -1330,13 +1333,6 @@ impl SyncCoordinator {
         let pair_name_ev = pair.name.clone();
 
         // Serializar refresh OAuth antes de spawnear rclone (previene races reescribiendo rclone.conf)
-        let using_custom_oauth = {
-            let cfg = self.config.read().await;
-            cfg.account
-                .as_ref()
-                .map(|a| a.using_custom_oauth)
-                .unwrap_or(false)
-        };
         if !is_local_mock_remote(&pair) {
             if let Err(RcloneError::AuthExpired) = self
                 .token_coord

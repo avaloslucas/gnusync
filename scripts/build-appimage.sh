@@ -40,6 +40,20 @@ if [[ -f "$SCRIPT_DIR/appimage-setup" ]]; then
   install -m 0755 "$SCRIPT_DIR/appimage-setup" "$APPDIR/usr/bin/appimage-setup"
 fi
 
+# Alinear StartupWMClass con enableGTKAppId (org.gnusync.app) e íconos 256x256 en hicolor
+DESKTOP_IN_APPDIR="$APPDIR/usr/share/applications/GNUSync.desktop"
+if [[ -f "$DESKTOP_IN_APPDIR" ]]; then
+  if grep -q '^StartupWMClass=' "$DESKTOP_IN_APPDIR"; then
+    sed -i 's/^StartupWMClass=.*/StartupWMClass=org.gnusync.app/' "$DESKTOP_IN_APPDIR"
+  else
+    printf 'StartupWMClass=org.gnusync.app\n' >> "$DESKTOP_IN_APPDIR"
+  fi
+fi
+if [[ -f "$ROOT_DIR/src-tauri/icons/128x128@2x.png" ]]; then
+  install -Dm 0644 "$ROOT_DIR/src-tauri/icons/128x128@2x.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/gnusync.png"
+  install -Dm 0644 "$ROOT_DIR/src-tauri/icons/128x128@2x.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/org.gnusync.app.png"
+fi
+
 echo "[build-appimage] 3/4 Descargando/verificando AppImage type2-runtime (libfuse3)..."
 mkdir -p "$CACHE_DIR" "$OUT_DIR"
 RUNTIME_BIN="$CACHE_DIR/type2-runtime-x86_64"

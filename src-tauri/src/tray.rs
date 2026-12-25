@@ -1,11 +1,13 @@
 use crate::sync::{GlobalSyncSnapshot, PairRuntimeStatus, PauseDurationOption, SyncCoordinator};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime};
 
 pub const TRAY_ID: &str = "gnusync-tray";
+
+static LAST_TRAY_VISUAL: Mutex<Option<TrayVisualState>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayVisualState {
@@ -248,6 +250,10 @@ pub fn setup_tray<R: Runtime>(
         })
         .build(app)?;
 
+    if let Ok(mut guard) = LAST_TRAY_VISUAL.lock() {
+        *guard = Some(TrayVisualState::Idle);
+    }
+
     Ok(())
 }
 
@@ -256,8 +262,26 @@ pub fn update_tray_from_snapshot<R: Runtime>(app: &AppHandle<R>, snap: &GlobalSy
         return;
     };
     let (visual, tooltip) = infer_visual_state(snap);
-    if let Ok(icon) = load_tray_icon(visual) {
-        let _ = tray.set_icon(Some(icon));
+
+    // Solo reescribir el PNG temporal del tray cuando cambia el estado visual:
+    // evita la condición de carrera en `libayatana-appindicator3` donde borrar/recrear
+    // el archivo PNG en cada tick de progreso deja el ícono en blanco.
+    let should_update_icon = LAST_TRAY_VISUAL
+        .lock()
+        .map(|mut guard| {
+            if *guard != Some(visual) {
+                *guard = Some(visual);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(true);
+
+    if should_update_icon {
+        if let Ok(icon) = load_tray_icon(visual) {
+            let _ = tray.set_icon(Some(icon));
+        }
     }
     let _ = tray.set_tooltip(Some(&tooltip));
     if let Ok(menu) = build_tray_menu(app, Some(snap)) {

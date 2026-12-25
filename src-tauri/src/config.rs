@@ -166,10 +166,10 @@ fn default_chunk_size() -> String {
     "64M".to_string()
 }
 fn default_transfers() -> u32 {
-    4
+    8
 }
 fn default_checkers() -> u32 {
-    8
+    16
 }
 fn default_poll_secs() -> u64 {
     20

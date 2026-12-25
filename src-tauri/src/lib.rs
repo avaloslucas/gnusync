@@ -30,9 +30,9 @@ use crate::sync::safety::{
 use crate::sync::{GlobalSyncSnapshot, PauseDurationOption, SyncCoordinator, UiEventSink};
 use crate::system::dbus::{has_status_notifier_watcher, spawn_system_monitor};
 use crate::system::instance::{
-    get_integration_status, install_via_appimage_setup, list_gnusync_data_paths,
-    repair_autostart_if_needed, sync_autostart_entry, uninstall_via_appimage_setup,
-    AppImageIntegrationStatus, InstanceLock, UninstallDataPathInfo,
+    ensure_runtime_desktop_icon, get_integration_status, install_via_appimage_setup,
+    list_gnusync_data_paths, repair_autostart_if_needed, sync_autostart_entry,
+    uninstall_via_appimage_setup, AppImageIntegrationStatus, InstanceLock, UninstallDataPathInfo,
 };
 use crate::system::secrets::{SecretBackendInfo, SecretManager};
 use chrono::Utc;
@@ -758,15 +758,18 @@ async fn save_settings(
     }
 
     sync_autostart_entry(settings.autostart).map_err(|e| e.to_string())?;
-    let excludes_changed = {
+    let restart_needed = {
         let mut cfg = state.coordinator.config.write().await;
-        let changed = cfg.settings.global_excludes != settings.global_excludes;
+        let changed = cfg.settings.global_excludes != settings.global_excludes
+            || cfg.settings.transfers != settings.transfers
+            || cfg.settings.drive_chunk_size != settings.drive_chunk_size
+            || cfg.settings.bandwidth_limit != settings.bandwidth_limit;
         cfg.settings = settings.clone();
         save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
         changed
     };
     state.coordinator.refresh_watchers().await;
-    if excludes_changed {
+    if restart_needed {
         state
             .coordinator
             .restart_running_for_filter_change(None)
@@ -832,6 +835,8 @@ pub fn run() {
         .init();
 
     let paths = AppPaths::resolve().expect("No se pudieron inicializar directorios XDG de GNUSync");
+    // Garantizar ícono y entrada .desktop ANTES de inicializar GTK / mapear la ventana en Wayland
+    ensure_runtime_desktop_icon();
     let (cfg, config_recovery_warning) = load_config_with_recovery(&paths);
     if let Some(ref w) = config_recovery_warning {
         warn!("{w}");
@@ -917,6 +922,15 @@ pub fn run() {
             let handle = app.handle().clone();
             let sink: Arc<dyn UiEventSink> = Arc::new(TauriUiSink { app: handle.clone() });
 
+            // Fijar ícono de ventana (_NET_WM_ICON en X11 y fallback GTK) antes de mostrarla
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(win_icon) =
+                    tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png"))
+                {
+                    let _ = win.set_icon(win_icon);
+                }
+            }
+
             let tray_registered = match tray::setup_tray(&handle, coord_for_setup.clone()) {
                 Ok(()) => true,
                 Err(e) => {
@@ -925,9 +939,12 @@ pub fn run() {
                 }
             };
 
-            if start_minimized && initial_tray_supported && tray_registered {
-                if let Some(win) = app.get_webview_window("main") {
+            let should_stay_hidden = start_minimized && initial_tray_supported && tray_registered;
+            if let Some(win) = app.get_webview_window("main") {
+                if should_stay_hidden {
                     let _ = win.hide();
+                } else {
+                    let _ = win.show();
                 }
             }
 

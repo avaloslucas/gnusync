@@ -492,41 +492,48 @@ function PairCard({
       </div>
 
       {/* Progreso en vivo */}
-      {isSyncing && (
-        <div className="rounded-xl bg-[#007AFF]/[0.06] border border-[#007AFF]/15 p-3 space-y-2">
-          <div className="flex items-center justify-between text-xs gap-2">
-            <span className="font-medium text-[#007AFF] truncate">
-              {stats?.transferring?.[0]?.name
-                ? `Transfiriendo: ${stats.transferring[0].name}`
-                : runtime?.status_message ?? "Analizando cambios…"}
-            </span>
-            <span className="text-black/60 dark:text-white/60 shrink-0 font-mono">
-              {stats
-                ? [
-                    stats.total_transfers > 0
-                      ? `${stats.transfers}/${stats.total_transfers}`
-                      : null,
-                    stats.speed > 0 ? formatSpeed(stats.speed) : null,
-                    pct !== null ? `${pct}%` : null,
-                    formatEta(stats.eta) ? `ETA ${formatEta(stats.eta)}` : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ") || "Analizando…"
-                : "Analizando…"}
-            </span>
+      {isSyncing && (() => {
+        const liveTransferSpeed =
+          stats?.transferring?.reduce((acc, t) => acc + (t.speed > 0 ? t.speed : 0), 0) ?? 0;
+        const displaySpeed = liveTransferSpeed > 0 ? liveTransferSpeed : (stats?.speed ?? 0);
+        const activeCount = stats?.transferring?.length ?? 0;
+        const activeLabel = stats?.transferring?.[0]?.name
+          ? activeCount > 1
+            ? `Transfiriendo: ${stats.transferring[0].name} (+${activeCount - 1} en paralelo)`
+            : `Transfiriendo: ${stats.transferring[0].name}`
+          : runtime?.status_message ?? "Analizando cambios…";
+        return (
+          <div className="rounded-xl bg-[#007AFF]/[0.06] border border-[#007AFF]/15 p-3 space-y-2">
+            <div className="flex items-center justify-between text-xs gap-2">
+              <span className="font-medium text-[#007AFF] truncate">{activeLabel}</span>
+              <span className="text-black/60 dark:text-white/60 shrink-0 font-mono">
+                {stats
+                  ? [
+                      stats.total_transfers > 0
+                        ? `${stats.transfers}/${stats.total_transfers}`
+                        : null,
+                      displaySpeed > 0 ? formatSpeed(displaySpeed) : null,
+                      pct !== null ? `${pct}%` : null,
+                      formatEta(stats.eta) ? `ETA ${formatEta(stats.eta)}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ") || "Analizando…"
+                  : "Analizando…"}
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
+              {pct !== null ? (
+                <div
+                  className="h-full bg-[#007AFF] transition-all duration-300"
+                  style={{ width: `${pct}%` }}
+                />
+              ) : (
+                <div className="h-full bg-[#007AFF] rounded-full gnusync-indeterminate-bar" />
+              )}
+            </div>
           </div>
-          <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
-            {pct !== null ? (
-              <div
-                className="h-full bg-[#007AFF] transition-all duration-300"
-                style={{ width: `${pct}%` }}
-              />
-            ) : (
-              <div className="h-full bg-[#007AFF] rounded-full gnusync-indeterminate-bar" />
-            )}
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Alerta de Escudo Anti-Borrado */}
       {isApproval && (
