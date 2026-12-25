@@ -1,0 +1,815 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import {
+  AlertTriangle,
+  BatteryCharging,
+  Download,
+  Gauge,
+  Info,
+  KeyRound,
+  Laptop,
+  Loader2,
+  LogOut,
+  Mail,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Trash2,
+  Wifi,
+  X,
+  Zap,
+} from "lucide-react";
+import { UI_SCALE_MAX, UI_SCALE_MIN } from "../hooks/useUiScale";
+import type {
+  AccountConfig,
+  AppImageIntegrationStatus,
+  GlobalSettings,
+  SecretBackendInfo,
+  ThemeMode,
+  UninstallDataPathInfo,
+} from "../types/gnusync";
+import { formatBytes } from "../types/gnusync";
+
+const DEFAULT_GLOBAL_EXCLUDES = [
+  ".git/**",
+  "node_modules/**",
+  "target/**",
+  ".DS_Store",
+  "Thumbs.db",
+  "*.tmp",
+  "*.part",
+  "*.crdownload",
+  ".goutputstream-*",
+  ".~lock.*",
+  "~$*",
+  ".gnusync-trash/**",
+];
+
+interface SettingsViewProps {
+  account: AccountConfig;
+  settings: GlobalSettings;
+  secretsInfo: SecretBackendInfo;
+  integration: AppImageIntegrationStatus;
+  traySupported: boolean;
+  uiScale: number;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onResetScale: () => void;
+  onSaved: () => void;
+  onOpenOAuthUpgrade: () => void;
+  onDisconnected: () => void;
+  showToast: (kind: "info" | "success" | "warn" | "error", text: string) => void;
+}
+
+export function SettingsView({
+  account,
+  settings,
+  secretsInfo,
+  integration,
+  traySupported,
+  uiScale,
+  onZoomIn,
+  onZoomOut,
+  onResetScale,
+  onSaved,
+  onOpenOAuthUpgrade,
+  onDisconnected,
+  showToast,
+}: SettingsViewProps) {
+  const [draft, setDraft] = useState<GlobalSettings>(settings);
+  const [liveIntegration, setLiveIntegration] = useState<AppImageIntegrationStatus>(integration);
+  const [excludesText, setExcludesText] = useState(settings.global_excludes.join("\n"));
+  const [saving, setSaving] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [setupBusy, setSetupBusy] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [showUninstallModal, setShowUninstallModal] = useState(false);
+  const [uninstallDataPaths, setUninstallDataPaths] = useState<UninstallDataPathInfo[]>([]);
+  const [loadingUninstallPreview, setLoadingUninstallPreview] = useState(false);
+
+  useEffect(() => {
+    setDraft(settings);
+    setExcludesText(settings.global_excludes.join("\n"));
+  }, [settings]);
+
+  useEffect(() => {
+    setLiveIntegration(integration);
+  }, [integration]);
+
+  // Re-detectar estado real en disco al abrir Ajustes o al volver el foco a la ventana
+  // (por si el usuario ejecutó appimage-setup desde la terminal).
+  useEffect(() => {
+    const refreshStatus = () => {
+      invoke<AppImageIntegrationStatus>("get_appimage_integration_status")
+        .then(setLiveIntegration)
+        .catch(() => {});
+    };
+    refreshStatus();
+    window.addEventListener("focus", refreshStatus);
+    return () => window.removeEventListener("focus", refreshStatus);
+  }, []);
+
+  const handleToggleAutostart = async (enabled: boolean) => {
+    setAutostartBusy(true);
+    setDraft((prev) => ({ ...prev, autostart: enabled }));
+    try {
+      await invoke<boolean>("set_autostart", { enabled });
+      showToast(
+        "success",
+        enabled
+          ? "Inicio automático activado: GNUSync arrancará en el system tray al iniciar sesión."
+          : "Inicio automático desactivado."
+      );
+      onSaved();
+    } catch (e) {
+      setDraft((prev) => ({ ...prev, autostart: !enabled }));
+      showToast("error", `No se pudo actualizar el inicio automático: ${String(e)}`);
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
+
+  const parsedDraftExcludes = excludesText
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const isDirty =
+    draft.autostart !== settings.autostart ||
+    draft.theme !== settings.theme ||
+    (draft.bandwidth_limit?.trim() || null) !== (settings.bandwidth_limit?.trim() || null) ||
+    draft.drive_chunk_size !== settings.drive_chunk_size ||
+    draft.transfers !== settings.transfers ||
+    draft.remote_poll_secs !== settings.remote_poll_secs ||
+    draft.max_delete_count !== settings.max_delete_count ||
+    draft.max_delete_percent !== settings.max_delete_percent ||
+    draft.pause_on_metered !== settings.pause_on_metered ||
+    draft.pause_on_low_battery !== settings.pause_on_low_battery ||
+    draft.low_battery_threshold !== settings.low_battery_threshold ||
+    JSON.stringify(parsedDraftExcludes) !== JSON.stringify(settings.global_excludes);
+
+  const handleDiscard = () => {
+    setDraft(settings);
+    setExcludesText(settings.global_excludes.join("\n"));
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const updated: GlobalSettings = {
+        ...draft,
+        ui_scale: uiScale,
+        bandwidth_limit: draft.bandwidth_limit?.trim() || null,
+        global_excludes: excludesText
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      };
+      await invoke("save_settings", { settings: updated });
+      showToast("success", "Ajustes guardados y aplicados.");
+      onSaved();
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleInstallAppImage = async () => {
+    setSetupBusy(true);
+    try {
+      const updated = await invoke<AppImageIntegrationStatus>("install_appimage_with_setup");
+      setLiveIntegration(updated);
+      showToast(
+        "success",
+        "GNUSync instalado con appimage-setup en ~/AppImages y agregado al menú de aplicaciones."
+      );
+      onSaved();
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
+  const handleOpenUninstallPrompt = async () => {
+    setShowUninstallModal(true);
+    setLoadingUninstallPreview(true);
+    try {
+      const list = await invoke<UninstallDataPathInfo[]>("preview_uninstall_app_data");
+      setUninstallDataPaths(list);
+    } catch {
+      setUninstallDataPaths([]);
+    } finally {
+      setLoadingUninstallPreview(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!showUninstallModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !setupBusy) setShowUninstallModal(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showUninstallModal, setupBusy]);
+
+  const handleUninstallAppImage = async (removeAppData: boolean) => {
+    setSetupBusy(true);
+    try {
+      const updated = await invoke<AppImageIntegrationStatus>("uninstall_appimage_with_setup", {
+        removeAppData,
+      });
+      setLiveIntegration(updated);
+      setShowUninstallModal(false);
+      showToast(
+        "info",
+        removeAppData
+          ? "GNUSync y todos sus datos (configuración, caché e historial) fueron eliminados."
+          : "GNUSync desinstalado del sistema. Se conservaron tus datos y configuración."
+      );
+      onSaved();
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    try {
+      await invoke("disconnect_account");
+      showToast("info", "Cuenta de Google Drive desconectada.");
+      onDisconnected();
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  };
+
+  return (
+    <div className="h-full overflow-y-auto px-6 md:px-8 pb-8 space-y-5 max-w-4xl mx-auto">
+      <div className="sticky top-0 z-20 -mx-6 md:-mx-8 px-6 md:px-8 py-4 bg-[#F5F5F7]/90 dark:bg-[#1C1C1E]/90 backdrop-blur-md border-b border-black/[0.05] dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <h2 className="text-xl font-semibold tracking-tight">Ajustes</h2>
+            {isDirty && (
+              <span className="px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                Cambios sin guardar
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-black/55 dark:text-white/55 mt-0.5">
+            Rendimiento de carga, seguridad, contexto inteligente y comportamiento de escritorio.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {isDirty && (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleDiscard}
+              className="icloud-btn-secondary text-xs"
+            >
+              Descartar
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={saving || !isDirty}
+            onClick={handleSave}
+            className="icloud-btn-primary"
+          >
+            <Save className="w-4 h-4" />
+            {saving ? "Guardando…" : "Guardar cambios"}
+          </button>
+        </div>
+      </div>
+
+      {/* Cuenta & Credenciales OAuth */}
+      <section className="icloud-card p-5 space-y-4">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <KeyRound className="w-4 h-4 text-[#007AFF]" />
+          Cuenta Google Drive y OAuth
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="space-y-1">
+            <p className="font-medium text-sm">
+              {account.email ?? "Cuenta Google Drive conectada"}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              {account.using_custom_oauth ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium">
+                  <Zap className="w-3 h-3" />
+                  API Propia ({account.client_id_preview ?? "configurada"})
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 font-medium">
+                  Clave compartida (velocidad limitada)
+                </span>
+              )}
+              <span className="inline-flex items-center gap-1 text-black/55 dark:text-white/55">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                {secretsInfo.encrypted_config_enabled
+                  ? "rclone.conf cifrado con GNOME Keyring"
+                  : "Protegido con permisos 0600"}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button onClick={onOpenOAuthUpgrade} className="icloud-btn-secondary text-xs">
+              {account.using_custom_oauth ? "Cambiar credenciales" : "Activar API Propia"}
+            </button>
+            <button
+              onClick={() => setConfirmDisconnect(true)}
+              className="icloud-btn-secondary text-xs text-red-600 dark:text-red-400"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Desconectar
+            </button>
+          </div>
+        </div>
+
+        {confirmDisconnect && (
+          <div className="rounded-xl bg-red-500/10 border border-red-500/25 p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <span className="text-red-800 dark:text-red-200">
+              ¿Desconectar <strong>{account.email ?? "tu cuenta de Google Drive"}</strong>? Se detendrá la sincronización y se eliminará el token local (tus archivos no se borran).
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setConfirmDisconnect(false)}
+                className="icloud-btn-secondary text-xs py-1"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDisconnect(false);
+                  handleDisconnect();
+                }}
+                className="px-3 py-1 rounded-xl text-xs font-medium bg-red-600 hover:bg-red-700 text-white cursor-pointer"
+              >
+                Sí, desconectar
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Sistema, Tema y AppImage */}
+      <section className="icloud-card p-5 space-y-4">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <Laptop className="w-4 h-4 text-[#007AFF]" />
+          Escritorio Linux y Apariencia
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+          <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] cursor-pointer">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <p className="font-medium">Iniciar al arrancar la sesión</p>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[0.625rem] font-medium ${
+                    draft.autostart
+                      ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                      : "bg-black/[0.06] dark:bg-white/[0.08] text-black/55 dark:text-white/55"
+                  }`}
+                >
+                  {draft.autostart ? "Activo" : "Inactivo"}
+                </span>
+              </div>
+              <p className="text-[0.6875rem] text-black/55 dark:text-white/55">
+                Abre GNUSync automáticamente en segundo plano con su ícono en el system tray.
+              </p>
+              {draft.autostart && !traySupported && (
+                <p className="text-[0.6875rem] text-amber-700 dark:text-amber-300 pt-0.5">
+                  No se detectó StatusNotifier/AppIndicator en este escritorio; en GNOME activá la extensión AppIndicator para ver el ícono en la barra superior.
+                </p>
+              )}
+            </div>
+            <input
+              type="checkbox"
+              disabled={autostartBusy}
+              checked={draft.autostart}
+              onChange={(e) => handleToggleAutostart(e.target.checked)}
+              className="w-4 h-4 mt-0.5 accent-[#007AFF] shrink-0"
+            />
+          </label>
+
+          <div className="p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] space-y-1.5">
+            <p className="font-medium">Tema visual</p>
+            <div className="flex gap-1.5">
+              {(
+                [
+                  ["system", "Sistema"],
+                  ["light", "Claro"],
+                  ["dark", "Oscuro"],
+                ] as [ThemeMode, string][]
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  onClick={() => setDraft({ ...draft, theme: m })}
+                  className={`flex-1 py-1 rounded-lg text-xs font-medium cursor-pointer transition ${
+                    draft.theme === m
+                      ? "bg-[#007AFF] text-white"
+                      : "bg-black/[0.05] dark:bg-white/[0.08]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] sm:col-span-2 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="font-medium">Tamaño de texto de la interfaz</p>
+              <p className="text-[0.6875rem] text-black/50 dark:text-white/50">
+                Atajos: <kbd className="font-mono">Ctrl +</kbd> aumentar ·{" "}
+                <kbd className="font-mono">Ctrl −</kbd> disminuir ·{" "}
+                <kbd className="font-mono">Ctrl 0</kbd> restablecer
+              </p>
+            </div>
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onZoomOut}
+                disabled={uiScale <= UI_SCALE_MIN}
+                aria-label="Disminuir tamaño de texto"
+                className="icloud-btn-secondary py-1 px-2.5 text-xs"
+              >
+                A−
+              </button>
+              <button
+                type="button"
+                onClick={onResetScale}
+                title="Clic para restablecer al 100%"
+                className="min-w-[3.75rem] py-1 px-2.5 rounded-xl text-xs font-mono font-medium bg-black/[0.05] hover:bg-black/[0.09] dark:bg-white/[0.08] dark:hover:bg-white/[0.13] transition cursor-pointer"
+              >
+                {uiScale}%
+              </button>
+              <button
+                type="button"
+                onClick={onZoomIn}
+                disabled={uiScale >= UI_SCALE_MAX}
+                aria-label="Aumentar tamaño de texto"
+                className="icloud-btn-secondary py-1 px-2.5 text-xs"
+              >
+                A+
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-3 pt-1 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="text-black/55 dark:text-white/55 min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <p className="font-medium text-black/80 dark:text-white/85">
+                  Instalación en el sistema (appimage-setup)
+                </p>
+                {liveIntegration.installed && (
+                  <span className="px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">
+                    Instalado
+                  </span>
+                )}
+              </div>
+              <p className="text-[0.6875rem] font-mono truncate select-text mt-0.5">
+                {liveIntegration.installed
+                  ? liveIntegration.installed_appimage_path ??
+                    liveIntegration.desktop_entry_path ??
+                    "Registrado en el menú de aplicaciones"
+                  : !liveIntegration.appimage_setup_available
+                  ? "No se encontró el script appimage-setup."
+                  : !liveIntegration.running_as_appimage
+                  ? "Ejecutá GNUSync desde su archivo .AppImage para instalarlo en ~/AppImages."
+                  : "Instala el .AppImage en ~/AppImages con ícono y acceso directo en el menú (appimage-setup --install)."}
+              </p>
+            </div>
+
+            {liveIntegration.installed ? (
+              <button
+                type="button"
+                disabled={setupBusy || !liveIntegration.appimage_setup_available}
+                onClick={handleOpenUninstallPrompt}
+                className="icloud-btn-secondary text-xs text-red-600 dark:text-red-400 shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {setupBusy ? "Desinstalando…" : "Desinstalar programa"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={
+                  setupBusy ||
+                  !liveIntegration.appimage_setup_available ||
+                  !liveIntegration.running_as_appimage
+                }
+                onClick={handleInstallAppImage}
+                className="icloud-btn-primary text-xs shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {setupBusy ? "Instalando…" : "Instalar programa"}
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Contexto Inteligente D-Bus */}
+      <section className="icloud-card p-5 space-y-3">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <Wifi className="w-4 h-4 text-[#007AFF]" />
+          Pausa Inteligente (D-Bus)
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] cursor-pointer">
+            <div>
+              <p className="font-medium">Pausar en redes medidas</p>
+              <p className="text-[0.6875rem] text-black/50 dark:text-white/50">
+                Detecta hotspots/datos móviles vía NetworkManager.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.pause_on_metered}
+              onChange={(e) => setDraft({ ...draft, pause_on_metered: e.target.checked })}
+              className="w-4 h-4 accent-[#007AFF]"
+            />
+          </label>
+
+          <div className="p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] space-y-2">
+            <label className="flex items-center justify-between gap-2 cursor-pointer">
+              <span className="font-medium inline-flex items-center gap-1.5">
+                <BatteryCharging className="w-3.5 h-3.5 text-emerald-500" />
+                Pausar con batería baja
+              </span>
+              <input
+                type="checkbox"
+                checked={draft.pause_on_low_battery}
+                onChange={(e) =>
+                  setDraft({ ...draft, pause_on_low_battery: e.target.checked })
+                }
+                className="w-4 h-4 accent-[#007AFF]"
+              />
+            </label>
+            <div className="flex items-center gap-2 text-[0.6875rem] text-black/60 dark:text-white/60">
+              <span>Umbral:</span>
+              <input
+                type="number"
+                min={5}
+                max={50}
+                value={draft.low_battery_threshold}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    low_battery_threshold: Number(e.target.value) || 15,
+                  })
+                }
+                className="icloud-input w-20 py-1 text-xs"
+              />
+              <span>%</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Rendimiento y Escudo Anti-Borrado */}
+      <section className="icloud-card p-5 space-y-4">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <Gauge className="w-4 h-4 text-[#007AFF]" />
+          Rendimiento de Google Drive y Escudo Anti-Borrado
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 items-end gap-3 text-xs">
+          <div>
+            <label className="block font-medium mb-1">Chunk de subida</label>
+            <select
+              value={draft.drive_chunk_size}
+              onChange={(e) => setDraft({ ...draft, drive_chunk_size: e.target.value })}
+              className="icloud-input text-xs"
+            >
+              <option value="16M">16 MB (baja RAM)</option>
+              <option value="32M">32 MB</option>
+              <option value="64M">64 MB (recomendado)</option>
+              <option value="128M">128 MB (fibra rápida)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Transferencias paralelas</label>
+            <input
+              type="number"
+              min={1}
+              max={16}
+              value={draft.transfers}
+              onChange={(e) =>
+                setDraft({ ...draft, transfers: Number(e.target.value) || 4 })
+              }
+              className="icloud-input text-xs"
+            />
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Límite ancho de banda</label>
+            <input
+              value={draft.bandwidth_limit ?? ""}
+              onChange={(e) => setDraft({ ...draft, bandwidth_limit: e.target.value })}
+              placeholder="Sin límite (ej. 10M)"
+              className="icloud-input text-xs"
+            />
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Chequeo remoto (seg)</label>
+            <input
+              type="number"
+              min={10}
+              max={300}
+              value={draft.remote_poll_secs}
+              onChange={(e) =>
+                setDraft({ ...draft, remote_poll_secs: Number(e.target.value) || 20 })
+              }
+              className="icloud-input text-xs"
+            />
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Alerta si borra &gt; archivos</label>
+            <input
+              type="number"
+              min={1}
+              max={500}
+              value={draft.max_delete_count}
+              onChange={(e) =>
+                setDraft({ ...draft, max_delete_count: Number(e.target.value) || 10 })
+              }
+              className="icloud-input text-xs"
+            />
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Alerta si borra &gt; % carpeta</label>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={draft.max_delete_percent}
+              onChange={(e) =>
+                setDraft({ ...draft, max_delete_percent: Number(e.target.value) || 15 })
+              }
+              className="icloud-input text-xs"
+            />
+          </div>
+        </div>
+
+        <div className="space-y-1.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <label className="block font-medium">
+              Exclusiones globales (una regla por línea — se filtran antes de inotify)
+            </label>
+            <button
+              type="button"
+              onClick={() => setExcludesText(DEFAULT_GLOBAL_EXCLUDES.join("\n"))}
+              className="inline-flex items-center gap-1 text-[0.6875rem] text-[#007AFF] hover:underline cursor-pointer shrink-0"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Restaurar predeterminadas
+            </button>
+          </div>
+          <textarea
+            rows={5}
+            value={excludesText}
+            onChange={(e) => setExcludesText(e.target.value)}
+            className="icloud-input font-mono text-xs"
+          />
+        </div>
+      </section>
+
+      {/* Acerca de */}
+      <section className="icloud-card p-5 space-y-2.5">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <Info className="w-4 h-4 text-[#007AFF]" />
+          Acerca de
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs select-text">
+          <div className="space-y-1">
+            <p className="font-semibold text-sm">
+              GNUSync <span className="text-xs font-normal text-black/50 dark:text-white/50">v0.1.0</span>
+            </p>
+            <p className="text-black/70 dark:text-white/75">
+              Autor: <span className="font-medium">Avalos Lucas Serafín</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => openUrl("mailto:avaloslucas@gmail.com").catch(() => {})}
+            className="inline-flex items-center gap-1.5 text-xs text-[#007AFF] hover:underline font-mono cursor-pointer"
+          >
+            <Mail className="w-3.5 h-3.5" />
+            avaloslucas@gmail.com
+          </button>
+        </div>
+      </section>
+
+      {/* Diálogo explícito de desinstalación (appimage-setup --uninstall) */}
+      {showUninstallModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Desinstalar GNUSync"
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="icloud-card w-full max-w-lg p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-red-500/12 text-red-600 dark:text-red-300 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-semibold">Desinstalar GNUSync</h3>
+                  <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
+                    Ejecutará <code className="font-mono">appimage-setup --uninstall</code> para quitar el programa de <code>~/AppImages</code>, el menú, el ícono y el inicio automático.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={setupBusy}
+                onClick={() => setShowUninstallModal(false)}
+                aria-label="Cerrar"
+                className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.06] dark:border-white/[0.08] p-3.5 space-y-2 text-xs">
+              <p className="font-semibold text-black/85 dark:text-white/90">
+                ¿Deseás eliminar también todos los datos de la aplicación?
+              </p>
+              <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
+                Esto incluye configuración, tokens locales, historial, caché y papelera de recuperación (tus carpetas sincronizadas y archivos en Google Drive <strong>nunca</strong> se tocan):
+              </p>
+
+              {loadingUninstallPreview ? (
+                <div className="flex items-center gap-2 text-[0.6875rem] text-black/50 dark:text-white/50 py-1">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  Buscando directorios de datos de GNUSync…
+                </div>
+              ) : uninstallDataPaths.length > 0 ? (
+                <ul className="space-y-1 font-mono text-[0.6875rem] text-black/70 dark:text-white/75 max-h-36 overflow-y-auto pt-1 select-text">
+                  {uninstallDataPaths.map((item) => (
+                    <li
+                      key={item.path}
+                      className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-black/[0.03] dark:bg-black/25"
+                    >
+                      <span className="truncate">{item.path}</span>
+                      <span className="shrink-0 opacity-70">{formatBytes(item.size_bytes)}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-[0.6875rem] text-black/50 dark:text-white/50 italic">
+                  No se detectaron directorios de datos adicionales.
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row flex-wrap justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={setupBusy}
+                onClick={() => setShowUninstallModal(false)}
+                className="icloud-btn-secondary text-xs"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={setupBusy}
+                onClick={() => handleUninstallAppImage(false)}
+                className="icloud-btn-secondary text-xs"
+              >
+                {setupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                Desinstalar y conservar datos
+              </button>
+              <button
+                type="button"
+                disabled={setupBusy}
+                onClick={() => handleUninstallAppImage(true)}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-red-600 hover:bg-red-700 text-white transition cursor-pointer disabled:opacity-50"
+              >
+                {setupBusy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                Desinstalar y borrar todos los datos
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

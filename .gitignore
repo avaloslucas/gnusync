@@ -1,0 +1,17 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-appimage/
+.cache/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/binaries/rclone-*
+src-tauri/gen/
+
+# Local / OS files
+.DS_Store
+*.log
+*.tmp
+.env
+.env.*

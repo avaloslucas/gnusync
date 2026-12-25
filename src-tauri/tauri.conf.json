@@ -1,0 +1,49 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "GNUSync",
+  "version": "0.1.0",
+  "identifier": "org.gnusync.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "GNUSync",
+        "width": 1060,
+        "height": 700,
+        "minWidth": 840,
+        "minHeight": 580,
+        "resizable": true,
+        "center": true,
+        "visible": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["appimage"],
+    "externalBin": ["binaries/rclone"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ],
+    "category": "Utility",
+    "shortDescription": "Sincronización de Google Drive en tiempo real estilo iCloud para Linux",
+    "longDescription": "GNUSync sincroniza carpetas locales con Google Drive en tiempo real (bidireccional y unidireccional) con rclone embebido, cifrado en GNOME Keyring y escudo anti-borrado en 4 capas.",
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  }
+}

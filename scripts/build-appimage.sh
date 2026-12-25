@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Construye GNUSync_<version>_amd64.AppImage autocontenido con:
+# - Sidecar oficial de rclone embebido
+# - Runtime estático AppImage/type2-runtime compilado contra libfuse3 (sin dependencia de libfuse2)
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+CACHE_DIR="$ROOT_DIR/.cache"
+OUT_DIR="$ROOT_DIR/dist-appimage"
+
+cd "$ROOT_DIR"
+
+VERSION="$(node -p "require('./package.json').version")"
+APPIMAGE_OUT="$OUT_DIR/GNUSync_${VERSION}_amd64.AppImage"
+
+echo "[build-appimage] 1/4 Asegurando sidecar de rclone..."
+bash "$SCRIPT_DIR/fetch-rclone.sh"
+
+echo "[build-appimage] 2/4 Compilando frontend + backend Tauri v2 (AppDir)..."
+export NO_STRIP=true
+export APPIMAGE_EXTRACT_AND_RUN=1
+npm run tauri build -- --bundles appimage
+
+APPDIR="$(find "$ROOT_DIR/src-tauri/target/release/bundle/appimage" -maxdepth 1 -type d -name "*.AppDir" | head -n 1)"
+if [[ -z "$APPDIR" || ! -d "$APPDIR" ]]; then
+  echo "[build-appimage] ERROR: No se encontró el directorio .AppDir generado por Tauri." >&2
+  exit 1
+fi
+
+# Verificar que el sidecar rclone está dentro del AppDir
+if [[ ! -x "$APPDIR/usr/bin/rclone" ]]; then
+  echo "[build-appimage] Copiando sidecar rclone en AppDir/usr/bin/rclone..."
+  install -m 0755 "$ROOT_DIR/src-tauri/binaries/rclone-x86_64-unknown-linux-gnu" "$APPDIR/usr/bin/rclone"
+fi
+
+# Embeber appimage-setup dentro del AppDir para instalar/desinstalar desde Ajustes
+if [[ -f "$SCRIPT_DIR/appimage-setup" ]]; then
+  install -m 0755 "$SCRIPT_DIR/appimage-setup" "$APPDIR/usr/bin/appimage-setup"
+fi
+
+echo "[build-appimage] 3/4 Descargando/verificando AppImage type2-runtime (libfuse3)..."
+mkdir -p "$CACHE_DIR" "$OUT_DIR"
+RUNTIME_BIN="$CACHE_DIR/type2-runtime-x86_64"
+if [[ ! -s "$RUNTIME_BIN" ]]; then
+  curl -fL --retry 3 -o "$RUNTIME_BIN" \
+    "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
+  chmod +x "$RUNTIME_BIN"
+fi
+
+if ! file "$RUNTIME_BIN" | grep -q "ELF 64-bit"; then
+  echo "[build-appimage] ERROR: type2-runtime descargado no es un binario ELF 64-bit válido." >&2
+  rm -f "$RUNTIME_BIN"
+  exit 1
+fi
+
+echo "[build-appimage] 4/4 Empaquetando ${APPIMAGE_OUT} con SquashFS + runtime libfuse3..."
+TMP_SQFS="$(mktemp "$CACHE_DIR/gnusync.XXXXXX.sqfs")"
+trap 'rm -f "$TMP_SQFS"' EXIT
+
+mksquashfs "$APPDIR" "$TMP_SQFS" -root-owned -noappend -comp zstd -Xcompression-level 12 -b 1M -quiet
+
+cat "$RUNTIME_BIN" "$TMP_SQFS" > "$APPIMAGE_OUT"
+chmod 0755 "$APPIMAGE_OUT"
+
+echo "[build-appimage] ✅ Generado correctamente: $APPIMAGE_OUT"
+ls -lh "$APPIMAGE_OUT"

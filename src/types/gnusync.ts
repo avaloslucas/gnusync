@@ -1,0 +1,390 @@
+export type SyncMode =
+  | "bidirectional"
+  | "upload_mirror"
+  | "upload_backup"
+  | "download_mirror";
+
+export type ThemeMode = "system" | "light" | "dark";
+
+export type PairRuntimeStatus =
+  | "idle"
+  | "queued"
+  | "syncing"
+  | "paused"
+  | "paused_timed"
+  | "paused_context"
+  | "awaiting_approval"
+  | "needs_resync"
+  | "error"
+  | "offline";
+
+export type PauseDurationOption =
+  | "minutes30"
+  | "hour1"
+  | "until_tomorrow"
+  | "indefinite";
+
+export interface AccountConfig {
+  remote_name: string;
+  email: string | null;
+  display_name: string | null;
+  using_custom_oauth: boolean;
+  client_id_preview: string | null;
+  keyring_backed: boolean;
+  connected_at: string;
+}
+
+export interface SyncPair {
+  id: string;
+  name: string;
+  local_path: string;
+  remote_path: string;
+  mode: SyncMode;
+  enabled: boolean;
+  paused: boolean;
+  protect_deletes: boolean;
+  excludes: string[];
+  last_sync_at: string | null;
+  last_known_file_count: number;
+  last_known_dev_id: number | null;
+  filters_hash: string | null;
+  initialized: boolean;
+  skipped_gdocs_count: number;
+  skipped_excluded_count: number;
+}
+
+export interface GlobalSettings {
+  autostart: boolean;
+  theme: ThemeMode;
+  ui_scale: number;
+  bandwidth_limit: string | null;
+  drive_chunk_size: string;
+  transfers: number;
+  checkers: number;
+  remote_poll_secs: number;
+  fallback_sync_mins: number;
+  max_delete_count: number;
+  max_delete_percent: number;
+  trash_retention_days: number;
+  pause_on_metered: boolean;
+  pause_on_low_battery: boolean;
+  low_battery_threshold: number;
+  notify_on_conflicts: boolean;
+  global_excludes: string[];
+}
+
+export interface AppConfig {
+  account: AccountConfig | null;
+  pairs: SyncPair[];
+  settings: GlobalSettings;
+}
+
+export interface TransferItem {
+  name: string;
+  size: number;
+  bytes: number;
+  percentage: number;
+  speed: number;
+  eta: number | null;
+}
+
+export interface SyncStats {
+  bytes: number;
+  total_bytes: number;
+  speed: number;
+  eta: number | null;
+  transfers: number;
+  total_transfers: number;
+  deletes: number;
+  renames: number;
+  errors: number;
+  transferring: TransferItem[];
+}
+
+export interface DryRunChange {
+  action: string;
+  side: "local" | "remote" | "unknown";
+  path: string;
+}
+
+export interface PreSyncSummary {
+  pair_id: string;
+  creates: number;
+  updates: number;
+  deletes: number;
+  renames: number;
+  gdocs_skipped: number;
+  excluded_local_count: number;
+  changes: DryRunChange[];
+}
+
+export interface PendingSafetyApproval {
+  pair_id: string;
+  pair_name: string;
+  reason: string;
+  delete_count: number;
+  total_known_files: number;
+  delete_percent: number;
+  deletes: DryRunChange[];
+  is_circuit_breaker?: boolean;
+  is_mount_change?: boolean;
+  created_at: string;
+}
+
+export type ErrorCode =
+  | "auth_expired"
+  | "rate_limited"
+  | "drive_quota_exceeded"
+  | "local_disk_full"
+  | "network_offline"
+  | "permission_denied"
+  | "bisync_needs_resync"
+  | "bisync_lock_stale"
+  | "config_decrypt_failed"
+  | "safety_block"
+  | "inotify_limit_reached"
+  | "unknown";
+
+export type RecoveryAction =
+  | "retry_sync"
+  | "force_resync"
+  | "reconnect_oauth"
+  | "upgrade_custom_oauth"
+  | "open_drive_web"
+  | "open_local_folder";
+
+export interface StructuredError {
+  code: ErrorCode;
+  title: string;
+  message: string;
+  technical_detail: string | null;
+  actions: RecoveryAction[];
+  retryable: boolean;
+  occurred_at: string;
+}
+
+export interface PairRuntimeState {
+  pair_id: string;
+  status: PairRuntimeStatus;
+  status_message: string | null;
+  last_error?: StructuredError | null;
+  stats: SyncStats | null;
+  pending_approval: PendingSafetyApproval | null;
+  watched_dirs: number;
+  watcher_warning: string | null;
+}
+
+export interface SystemContextState {
+  tray_supported: boolean;
+  on_metered_network: boolean;
+  on_battery: boolean;
+  battery_percentage: number | null;
+  sleeping: boolean;
+}
+
+export interface ActivityEntry {
+  id: string;
+  pair_id: string;
+  pair_name: string;
+  action: string;
+  file_path: string;
+  size_bytes: number;
+  status: string;
+  message: string | null;
+  created_at: string;
+}
+
+export interface ConflictRecord {
+  id: string;
+  pair_id: string;
+  pair_name: string;
+  original_rel_path: string;
+  conflict_rel_path: string;
+  local_path: string;
+  conflict_path: string;
+  detected_at: string;
+  resolved: boolean;
+}
+
+export interface ConflictPreview {
+  conflict: ConflictRecord;
+  local_exists: boolean;
+  local_size: number;
+  local_modified: string | null;
+  local_text_preview: string | null;
+  conflict_exists: boolean;
+  conflict_size: number;
+  conflict_modified: string | null;
+  conflict_text_preview: string | null;
+  is_image: boolean;
+}
+
+export interface TrashItem {
+  id: string;
+  pair_id: string;
+  pair_name: string;
+  original_local_path: string;
+  backup_path: string;
+  size_bytes: number;
+  moved_at: string;
+  restored: boolean;
+}
+
+export interface PairSyncMeta {
+  last_sync_at: string | null;
+  skipped_gdocs_count: number;
+  skipped_excluded_count: number;
+}
+
+export interface GlobalSyncSnapshot {
+  global_paused: boolean;
+  paused_until: string | null;
+  context_paused_reason: string | null;
+  context_override_active: boolean;
+  context: SystemContextState;
+  auth_expired: boolean;
+  pair_states: Record<string, PairRuntimeState>;
+  pair_meta?: Record<string, PairSyncMeta>;
+  unresolved_conflicts: number;
+  recent_activity: ActivityEntry[];
+}
+
+export interface SecretBackendInfo {
+  keyring_available: boolean;
+  encrypted_config_enabled: boolean;
+  warning: string | null;
+}
+
+export interface AppImageIntegrationStatus {
+  running_as_appimage: boolean;
+  current_binary_path: string;
+  appimage_setup_available: boolean;
+  installed: boolean;
+  installed_appimage_path: string | null;
+  desktop_entry_path: string | null;
+  autostart_enabled: boolean;
+}
+
+export interface UninstallDataPathInfo {
+  path: string;
+  size_bytes: number;
+}
+
+export interface ExistingRcloneRemote {
+  name: string;
+  has_custom_oauth: boolean;
+  client_id_preview: string | null;
+  has_token: boolean;
+}
+
+export interface GcloudStatus {
+  installed: boolean;
+  authenticated_account: string | null;
+}
+
+export interface OAuthClientCredentials {
+  client_id: string;
+  client_secret: string;
+  project_id: string | null;
+  source_file: string | null;
+}
+
+export interface DriveQuota {
+  total: number | null;
+  used: number | null;
+  trashed: number | null;
+  free: number | null;
+}
+
+export interface DriveProfile {
+  email: string | null;
+  display_name: string | null;
+  photo_link: string | null;
+  quota: DriveQuota;
+}
+
+export interface RemoteDirEntry {
+  name: string;
+  path: string;
+  id: string | null;
+}
+
+export interface FileSyncExplanation {
+  file_path: string;
+  will_sync: boolean;
+  reason: string;
+  matched_rule: string | null;
+}
+
+export interface BootstrapPayload {
+  config: AppConfig;
+  snapshot: GlobalSyncSnapshot;
+  secrets_info: SecretBackendInfo;
+  integration: AppImageIntegrationStatus;
+  existing_rclone_remotes: ExistingRcloneRemote[];
+  gcloud: GcloudStatus;
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (bytes == null || bytes < 0) return "0 B";
+  if (bytes === 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const val = bytes / Math.pow(1024, idx);
+  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatSpeed(bytesPerSec: number): string {
+  if (!bytesPerSec || bytesPerSec <= 0) return "0 KB/s";
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+export function formatEta(seconds: number | null | undefined): string | null {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const s = Math.round(seconds);
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return remS > 0 ? `${m} m ${remS} s` : `${m} m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM > 0 ? `${h} h ${remM} m` : `${h} h`;
+}
+
+export function formatRelativeTime(iso: string | null | undefined): string {
+  if (!iso) return "Nunca";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  const diffSec = Math.floor((Date.now() - date.getTime()) / 1000);
+  if (diffSec < 10) return "ahora mismo";
+  if (diffSec < 60) return `hace ${diffSec} s`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `hace ${diffMin} min`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `hace ${diffHr} h`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `hace ${diffDays} d`;
+}
+
+export function formatCountdown(isoUntil: string | null | undefined): string | null {
+  if (!isoUntil) return null;
+  const target = new Date(isoUntil).getTime();
+  const diffMin = Math.max(1, Math.ceil((target - Date.now()) / 60000));
+  if (diffMin < 60) return `reanuda en ${diffMin} min`;
+  const hrs = Math.floor(diffMin / 60);
+  const mins = diffMin % 60;
+  return mins > 0 ? `reanuda en ${hrs} h ${mins} min` : `reanuda en ${hrs} h`;
+}
+
+export function syncModeLabel(mode: SyncMode): string {
+  switch (mode) {
+    case "bidirectional":
+      return "Bidireccional";
+    case "upload_mirror":
+      return "Local → Drive (Espejo)";
+    case "upload_backup":
+      return "Local → Drive (Respaldo)";
+    case "download_mirror":
+      return "Drive → Local (Espejo)";
+  }
+}

@@ -1,0 +1,72 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    color-scheme: light;
+  }
+
+  .dark {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-[#F5F5F7] text-[#1D1D1F] dark:bg-[#1C1C1E] dark:text-[#F5F5F7] overflow-hidden select-none;
+  }
+}
+
+/* Scrollbars sutiles estilo macOS */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 120, 128, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 120, 128, 0.45);
+}
+
+.icloud-card {
+  @apply bg-white/85 dark:bg-[#2C2C2E]/85 backdrop-blur-xl border border-black/[0.06] dark:border-white/[0.08] rounded-2xl shadow-[0_1px_3px_rgba(0,0,0,0.04)];
+}
+
+.icloud-sidebar {
+  @apply bg-[#ECECEE]/80 dark:bg-[#242426]/85 backdrop-blur-2xl border-r border-black/[0.06] dark:border-white/[0.07];
+}
+
+.icloud-btn-primary {
+  @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-[#007AFF] hover:bg-[#0066D6] active:scale-[0.99] text-white transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer;
+}
+
+.icloud-btn-secondary {
+  @apply inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium bg-black/[0.05] hover:bg-black/[0.09] dark:bg-white/[0.08] dark:hover:bg-white/[0.13] text-[#1D1D1F] dark:text-[#F5F5F7] transition-all active:scale-[0.99] disabled:opacity-50 cursor-pointer;
+}
+
+.icloud-input {
+  @apply w-full px-3.5 py-2 rounded-xl text-sm bg-white dark:bg-[#1C1C1E] border border-black/[0.12] dark:border-white/[0.14] text-[#1D1D1F] dark:text-[#F5F5F7] placeholder:text-black/35 dark:placeholder:text-white/35 focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 focus:border-[#007AFF] transition-all;
+}
+
+@keyframes gnusync-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.gnusync-indeterminate-bar {
+  width: 35%;
+  animation: gnusync-indeterminate 1.4s ease-in-out infinite;
+}

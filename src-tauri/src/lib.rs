@@ -1,0 +1,1035 @@
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod rclone;
+pub mod sync;
+pub mod system;
+pub mod tray;
+
+use crate::config::{
+    clamp_ui_scale, load_config_with_recovery, save_config_atomic, AccountConfig, AppConfig,
+    AppPaths, GlobalSettings, SyncMode, SyncPair,
+};
+use crate::db::{ActivityEntry, ConflictRecord, HistoryDb, TrashItem};
+use crate::rclone::auth::{
+    detect_existing_rclone_drive_remotes, detect_gcloud_status, extract_existing_rclone_remote,
+    mask_client_id, parse_google_client_secret_json, run_browser_oauth_flow, secure_delete_file,
+    setup_gcloud_project_and_drive_api, validate_oauth_pair, write_gdrive_remote,
+    DownloadsOAuthWatcher, ExistingRcloneRemote, GcloudStatus, OAuthClientCredentials,
+    OAuthTokenCoordinator, REMOTE_NAME,
+};
+use crate::rclone::parser::SyncStats;
+use crate::rclone::remote::{
+    create_remote_dir, get_drive_profile, list_remote_dirs, DriveProfile, RemoteDirEntry,
+};
+use crate::sync::safety::{
+    build_conflict_preview, normalize_path_for_compare, paths_overlap, resolve_conflict_on_disk,
+    restore_trash_item, ConflictPreview, ConflictResolutionChoice, FileSyncExplanation,
+    FilterEngine, PreSyncSummary,
+};
+use crate::sync::{GlobalSyncSnapshot, PauseDurationOption, SyncCoordinator, UiEventSink};
+use crate::system::dbus::{has_status_notifier_watcher, spawn_system_monitor};
+use crate::system::instance::{
+    get_integration_status, install_via_appimage_setup, list_gnusync_data_paths,
+    repair_autostart_if_needed, sync_autostart_entry, uninstall_via_appimage_setup,
+    AppImageIntegrationStatus, InstanceLock, UninstallDataPathInfo,
+};
+use crate::system::secrets::{SecretBackendInfo, SecretManager};
+use chrono::Utc;
+use serde::Serialize;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+pub struct AppState {
+    pub coordinator: Arc<SyncCoordinator>,
+    pub instance_lock: Mutex<Option<InstanceLock>>,
+    pub downloads_watcher: Mutex<Option<DownloadsOAuthWatcher>>,
+    pub tray_supported: Arc<AtomicBool>,
+}
+
+struct TauriUiSink {
+    app: AppHandle,
+}
+
+#[derive(Clone, Serialize)]
+struct LiveStatsPayload {
+    pair_id: String,
+    stats: SyncStats,
+}
+
+impl UiEventSink for TauriUiSink {
+    fn emit_snapshot(&self, snapshot: &GlobalSyncSnapshot) {
+        let _ = self.app.emit("gnusync:state", snapshot);
+        tray::update_tray_from_snapshot(&self.app, snapshot);
+    }
+
+    fn emit_stats(&self, pair_id: &str, stats: &SyncStats) {
+        let _ = self.app.emit(
+            "gnusync:stats",
+            LiveStatsPayload {
+                pair_id: pair_id.to_string(),
+                stats: stats.clone(),
+            },
+        );
+    }
+
+    fn emit_notification(&self, title: &str, body: &str) {
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show();
+    }
+}
+
+#[derive(Serialize)]
+struct BootstrapPayload {
+    config: AppConfig,
+    snapshot: GlobalSyncSnapshot,
+    secrets_info: SecretBackendInfo,
+    integration: AppImageIntegrationStatus,
+    existing_rclone_remotes: Vec<ExistingRcloneRemote>,
+    gcloud: GcloudStatus,
+}
+
+#[tauri::command]
+async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
+    let config = state.coordinator.config.read().await.clone();
+    let snapshot = state.coordinator.snapshot().await;
+    let secrets_info = state.coordinator.secrets.info();
+    let integration = get_integration_status(config.settings.autostart);
+    // Solo detectar remotes previos y gcloud durante Onboarding (evita lanzar Python gcloud en cada refresh)
+    let (existing_rclone_remotes, gcloud) = if config.account.is_none() {
+        (
+            detect_existing_rclone_drive_remotes(),
+            detect_gcloud_status().await,
+        )
+    } else {
+        (
+            Vec::new(),
+            GcloudStatus {
+                installed: false,
+                authenticated_account: None,
+            },
+        )
+    };
+
+    Ok(BootstrapPayload {
+        config,
+        snapshot,
+        secrets_info,
+        integration,
+        existing_rclone_remotes,
+        gcloud,
+    })
+}
+
+#[tauri::command]
+async fn get_drive_account_profile(state: State<'_, AppState>) -> Result<DriveProfile, String> {
+    let profile = get_drive_profile(
+        &state.coordinator.paths,
+        &state.coordinator.secrets,
+        &state.coordinator.token_coord,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Persistir email / nombre actualizados en config.json
+    let mut cfg = state.coordinator.config.write().await;
+    if let Some(acc) = cfg.account.as_mut() {
+        if profile.email.is_some() {
+            acc.email = profile.email.clone();
+        }
+        if profile.display_name.is_some() {
+            acc.display_name = profile.display_name.clone();
+        }
+        let _ = save_config_atomic(&state.coordinator.paths, &cfg);
+    }
+
+    Ok(profile)
+}
+
+#[tauri::command]
+async fn parse_oauth_json_file(path: String) -> Result<OAuthClientCredentials, String> {
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("No se pudo leer el archivo JSON: {e}"))?;
+    parse_google_client_secret_json(&content, Some(path))
+}
+
+#[tauri::command]
+async fn start_downloads_oauth_watcher(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let mut guard = state
+        .downloads_watcher
+        .lock()
+        .map_err(|_| "Error de bloqueo".to_string())?;
+    let app_clone = app.clone();
+    *guard = DownloadsOAuthWatcher::start(move |creds| {
+        let _ = app_clone.emit("gnusync:oauth-json-detected", &creds);
+    });
+    Ok(guard.is_some())
+}
+
+#[tauri::command]
+async fn stop_downloads_oauth_watcher(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state
+        .downloads_watcher
+        .lock()
+        .map_err(|_| "Error de bloqueo".to_string())?;
+    if let Some(w) = guard.take() {
+        w.stop();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn setup_gcloud_project() -> Result<String, String> {
+    setup_gcloud_project_and_drive_api().await
+}
+
+#[tauri::command]
+async fn connect_google_drive(
+    state: State<'_, AppState>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    source_json_path: Option<String>,
+    secure_delete_source_json: bool,
+) -> Result<AccountConfig, String> {
+    let cid_clean = client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let csec_clean = client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let using_custom = match (cid_clean, csec_clean) {
+        (Some(cid), Some(csec)) => {
+            validate_oauth_pair(cid, csec)?;
+            true
+        }
+        (None, None) => false,
+        _ => {
+            return Err("Debés ingresar tanto Client ID como Client Secret (o dejar ambos vacíos para clave compartida).".into());
+        }
+    };
+
+    run_browser_oauth_flow(
+        &state.coordinator.paths,
+        &state.coordinator.secrets,
+        cid_clean,
+        csec_clean,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Eliminación segura por defecto del client_secret_*.json descargado en ~/Descargas
+    if secure_delete_source_json {
+        if let Some(src_path) = source_json_path.as_deref() {
+            let _ = secure_delete_file(Path::new(src_path));
+        }
+    }
+
+    let profile = get_drive_profile(
+        &state.coordinator.paths,
+        &state.coordinator.secrets,
+        &state.coordinator.token_coord,
+    )
+    .await
+    .ok();
+
+    let account = AccountConfig {
+        remote_name: REMOTE_NAME.to_string(),
+        email: profile.as_ref().and_then(|p| p.email.clone()),
+        display_name: profile.as_ref().and_then(|p| p.display_name.clone()),
+        using_custom_oauth: using_custom,
+        client_id_preview: cid_clean.map(mask_client_id),
+        keyring_backed: state.coordinator.secrets.info().encrypted_config_enabled,
+        connected_at: Utc::now().to_rfc3339(),
+    };
+
+    {
+        let mut cfg = state.coordinator.config.write().await;
+        cfg.account = Some(account.clone());
+        save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+    }
+
+    state.coordinator.on_account_reconnected().await;
+    Ok(account)
+}
+
+#[tauri::command]
+async fn import_existing_rclone_remote(
+    state: State<'_, AppState>,
+    remote_name: String,
+) -> Result<AccountConfig, String> {
+    let (cid, csec, token) = extract_existing_rclone_remote(&remote_name)?;
+    let using_custom = cid.is_some() && csec.is_some();
+
+    if token.is_some() {
+        write_gdrive_remote(
+            &state.coordinator.paths,
+            &state.coordinator.secrets,
+            cid.as_deref(),
+            csec.as_deref(),
+            token.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    } else {
+        run_browser_oauth_flow(
+            &state.coordinator.paths,
+            &state.coordinator.secrets,
+            cid.as_deref(),
+            csec.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    let profile = get_drive_profile(
+        &state.coordinator.paths,
+        &state.coordinator.secrets,
+        &state.coordinator.token_coord,
+    )
+    .await
+    .map_err(|e| format!("Credenciales importadas pero falló la verificación en Drive: {e}"))?;
+
+    let account = AccountConfig {
+        remote_name: REMOTE_NAME.to_string(),
+        email: profile.email,
+        display_name: profile.display_name,
+        using_custom_oauth: using_custom,
+        client_id_preview: cid.as_deref().map(mask_client_id),
+        keyring_backed: state.coordinator.secrets.info().encrypted_config_enabled,
+        connected_at: Utc::now().to_rfc3339(),
+    };
+
+    {
+        let mut cfg = state.coordinator.config.write().await;
+        cfg.account = Some(account.clone());
+        save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+    }
+
+    state.coordinator.on_account_reconnected().await;
+    Ok(account)
+}
+
+#[tauri::command]
+async fn disconnect_account(state: State<'_, AppState>) -> Result<(), String> {
+    state.coordinator.on_account_disconnected().await;
+    let _ = secure_delete_file(&state.coordinator.paths.rclone_conf_path());
+    let mut cfg = state.coordinator.config.write().await;
+    cfg.account = None;
+    save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn browse_remote_dirs(
+    state: State<'_, AppState>,
+    parent_path: String,
+) -> Result<Vec<RemoteDirEntry>, String> {
+    list_remote_dirs(
+        &state.coordinator.paths,
+        &state.coordinator.secrets,
+        &parent_path,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_drive_folder(
+    state: State<'_, AppState>,
+    remote_path: String,
+) -> Result<(), String> {
+    create_remote_dir(
+        &state.coordinator.paths,
+        &state.coordinator.secrets,
+        &remote_path,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_new_pair(
+    state: State<'_, AppState>,
+    name: String,
+    local_path: String,
+    remote_path: String,
+    mode: SyncMode,
+    protect_deletes: bool,
+    excludes: Vec<String>,
+) -> Result<PreSyncSummary, String> {
+    let pair = SyncPair::new(name, local_path, remote_path, mode, protect_deletes, excludes);
+    state.coordinator.preview_pair_sync(&pair).await
+}
+
+fn remote_paths_overlap(a: &str, b: &str) -> bool {
+    let ca = a.trim_matches('/');
+    let cb = b.trim_matches('/');
+    if ca.is_empty() || cb.is_empty() {
+        return true;
+    }
+    ca == cb
+        || ca.starts_with(&format!("{cb}/"))
+        || cb.starts_with(&format!("{ca}/"))
+}
+
+#[tauri::command]
+async fn add_sync_pair(
+    state: State<'_, AppState>,
+    name: String,
+    local_path: String,
+    remote_path: String,
+    mode: SyncMode,
+    protect_deletes: bool,
+    excludes: Vec<String>,
+) -> Result<SyncPair, String> {
+    let local_p = Path::new(&local_path);
+    if !local_p.is_dir() {
+        return Err("La carpeta local seleccionada no existe.".into());
+    }
+    let norm_local = normalize_path_for_compare(local_p);
+    let norm_str = norm_local.to_string_lossy();
+    if matches!(
+        norm_str.as_ref(),
+        "/" | "/proc" | "/sys" | "/dev" | "/run" | "/boot" | "/etc" | "/usr"
+    ) {
+        return Err(format!(
+            "Por seguridad no se permite sincronizar el directorio del sistema '{}'.",
+            norm_str
+        ));
+    }
+
+    let pair = SyncPair::new(
+        name,
+        norm_str.to_string(),
+        remote_path,
+        mode,
+        protect_deletes,
+        excludes,
+    );
+    {
+        let mut cfg = state.coordinator.config.write().await;
+        if let Some(existing) = cfg
+            .pairs
+            .iter()
+            .find(|p| paths_overlap(Path::new(&p.local_path), Path::new(&pair.local_path)))
+        {
+            return Err(format!(
+                "Esa carpeta local se solapa con '{}' ({}). Elegí una carpeta independiente.",
+                existing.name, existing.local_path
+            ));
+        }
+        if let Some(existing) = cfg
+            .pairs
+            .iter()
+            .find(|p| remote_paths_overlap(&p.remote_path, &pair.remote_path))
+        {
+            return Err(format!(
+                "El destino en Drive se solapa con '{}' (Drive:/{}). Elegí otra carpeta remota.",
+                existing.name,
+                if existing.remote_path.is_empty() {
+                    "(Raíz)"
+                } else {
+                    &existing.remote_path
+                }
+            ));
+        }
+        cfg.pairs.push(pair.clone());
+        save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+    }
+
+    state.coordinator.refresh_watchers().await;
+    state.coordinator.trigger_pair_sync(pair.id.clone(), false).await;
+    Ok(pair)
+}
+
+#[tauri::command]
+async fn update_sync_pair(
+    state: State<'_, AppState>,
+    pair_id: String,
+    mode: SyncMode,
+    protect_deletes: bool,
+    excludes: Vec<String>,
+) -> Result<SyncPair, String> {
+    let (updated, changed_filters) = {
+        let mut cfg = state.coordinator.config.write().await;
+        let pair = cfg
+            .pairs
+            .iter_mut()
+            .find(|p| p.id == pair_id)
+            .ok_or_else(|| "Carpeta no encontrada".to_string())?;
+        let changed =
+            pair.excludes != excludes || pair.mode != mode || pair.protect_deletes != protect_deletes;
+        // Si cambia el modo o se desactiva `protect_deletes` en Bidireccional,
+        // forzamos resync limpio en la próxima pasada (copy --update no actualiza listados bisync).
+        if pair.mode != mode
+            || (mode == SyncMode::Bidirectional && pair.protect_deletes && !protect_deletes)
+        {
+            pair.initialized = false;
+        }
+        pair.mode = mode;
+        pair.protect_deletes = protect_deletes;
+        pair.excludes = excludes;
+        let clone = pair.clone();
+        save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+        (clone, changed)
+    };
+
+    state.coordinator.refresh_watchers().await;
+    if changed_filters {
+        state
+            .coordinator
+            .restart_running_for_filter_change(Some(&pair_id))
+            .await;
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn remove_sync_pair(state: State<'_, AppState>, pair_id: String) -> Result<(), String> {
+    {
+        let mut cfg = state.coordinator.config.write().await;
+        cfg.pairs.retain(|p| p.id != pair_id);
+        save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+    }
+    // Cancela y espera al proceso rclone, limpia pair_states/colas, borra .filters y workdir
+    // (JAMÁS borra archivos locales ni de Google Drive)
+    state.coordinator.remove_pair_runtime(&pair_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_pair_now(
+    state: State<'_, AppState>,
+    pair_id: String,
+    force_resync: bool,
+) -> Result<(), String> {
+    state.coordinator.trigger_pair_sync(pair_id, force_resync).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_all_now(state: State<'_, AppState>) -> Result<(), String> {
+    state.coordinator.trigger_all_enabled().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_pair_pause(
+    state: State<'_, AppState>,
+    pair_id: String,
+    paused: bool,
+) -> Result<(), String> {
+    state.coordinator.set_pair_paused(&pair_id, paused).await
+}
+
+#[tauri::command]
+async fn pause_all_sync(
+    state: State<'_, AppState>,
+    duration: PauseDurationOption,
+) -> Result<(), String> {
+    state.coordinator.pause_global(duration).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume_all_sync(state: State<'_, AppState>) -> Result<(), String> {
+    state.coordinator.resume_global().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn override_context_pause_now(state: State<'_, AppState>) -> Result<(), String> {
+    state.coordinator.override_context_pause().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn approve_safety_block(state: State<'_, AppState>, pair_id: String) -> Result<(), String> {
+    state.coordinator.approve_safety_deletes(&pair_id).await
+}
+
+#[tauri::command]
+async fn recheck_safety_block(
+    state: State<'_, AppState>,
+    pair_id: String,
+    accept_mount_change: bool,
+) -> Result<(), String> {
+    state
+        .coordinator
+        .recheck_safety_block(&pair_id, accept_mount_change)
+        .await
+}
+
+#[tauri::command]
+async fn safe_merge_safety_block(state: State<'_, AppState>, pair_id: String) -> Result<(), String> {
+    state.coordinator.run_safe_merge_for_pair(&pair_id).await
+}
+
+#[tauri::command]
+async fn cancel_safety_block(state: State<'_, AppState>, pair_id: String) -> Result<(), String> {
+    state
+        .coordinator
+        .cancel_safety_approval_and_pause(&pair_id)
+        .await
+}
+
+#[tauri::command]
+async fn inspect_why_not_synced(
+    state: State<'_, AppState>,
+    pair_id: String,
+    file_path: String,
+) -> Result<FileSyncExplanation, String> {
+    let cfg = state.coordinator.config.read().await;
+    let pair = cfg
+        .pairs
+        .iter()
+        .find(|p| p.id == pair_id)
+        .ok_or_else(|| "Carpeta no encontrada".to_string())?;
+    let engine = FilterEngine::compile_for_pair(
+        &state.coordinator.paths,
+        pair,
+        &cfg.settings.global_excludes,
+    );
+    Ok(engine.explain_file(pair, Path::new(&file_path)))
+}
+
+#[tauri::command]
+async fn list_activity(
+    state: State<'_, AppState>,
+    limit: usize,
+    action_filter: Option<String>,
+    query: Option<String>,
+) -> Result<Vec<ActivityEntry>, String> {
+    state
+        .coordinator
+        .db
+        .list_activity(limit, action_filter.as_deref(), query.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_conflicts(state: State<'_, AppState>) -> Result<Vec<ConflictRecord>, String> {
+    state
+        .coordinator
+        .db
+        .list_unresolved_conflicts()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_conflict(
+    state: State<'_, AppState>,
+    conflict_id: String,
+) -> Result<ConflictPreview, String> {
+    let rec = state
+        .coordinator
+        .db
+        .get_conflict(&conflict_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Conflicto no encontrado".to_string())?;
+    Ok(build_conflict_preview(rec))
+}
+
+#[tauri::command]
+async fn resolve_conflict(
+    state: State<'_, AppState>,
+    conflict_id: String,
+    choice: ConflictResolutionChoice,
+) -> Result<(), String> {
+    let rec = state
+        .coordinator
+        .db
+        .get_conflict(&conflict_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Conflicto no encontrado".to_string())?;
+    let pair = {
+        let cfg = state.coordinator.config.read().await;
+        cfg.pairs
+            .iter()
+            .find(|p| p.id == rec.pair_id)
+            .cloned()
+            .ok_or_else(|| "Carpeta vinculada no encontrada".to_string())?
+    };
+
+    resolve_conflict_on_disk(
+        &state.coordinator.paths,
+        &state.coordinator.db,
+        &pair,
+        &rec,
+        choice,
+    )?;
+
+    state.coordinator.emit_snapshot().await;
+    state.coordinator.trigger_pair_sync(pair.id, false).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_trash(state: State<'_, AppState>) -> Result<Vec<TrashItem>, String> {
+    state
+        .coordinator
+        .db
+        .list_trash_items(200)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_from_trash(
+    state: State<'_, AppState>,
+    trash_id: String,
+) -> Result<String, String> {
+    let item = state
+        .coordinator
+        .db
+        .get_trash_item(&trash_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Elemento no encontrado en Papelera de Recuperación".to_string())?;
+    let restored = restore_trash_item(&state.coordinator.db, &item)?;
+    Ok(restored.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn set_ui_scale(state: State<'_, AppState>, scale: u16) -> Result<u16, String> {
+    let clamped = clamp_ui_scale(scale);
+    let mut cfg = state.coordinator.config.write().await;
+    cfg.settings.ui_scale = clamped;
+    save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+    Ok(clamped)
+}
+
+#[tauri::command]
+async fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    sync_autostart_entry(enabled).map_err(|e| e.to_string())?;
+    let mut cfg = state.coordinator.config.write().await;
+    cfg.settings.autostart = enabled;
+    save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+    Ok(enabled)
+}
+
+fn validate_bandwidth_limit(bw: &str) -> Result<(), String> {
+    let trimmed = bw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
+        return Ok(());
+    }
+    // Formato estándar de rclone: número (entero o decimal) + sufijo opcional B/K/M/G/T (ej. 10M, 500K, 2.5M)
+    let lower = trimmed.to_lowercase();
+    let num_part = lower
+        .trim_end_matches(|c: char| matches!(c, 'b' | 'k' | 'm' | 'g' | 't'));
+    if num_part.is_empty() || num_part.parse::<f64>().map(|v| !v.is_finite() || v < 0.0).unwrap_or(true) {
+        return Err(format!(
+            "Límite de ancho de banda inválido: '{trimmed}'. Usá un formato como 10M, 500K, 2G o dejalo vacío."
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_settings(
+    state: State<'_, AppState>,
+    mut settings: GlobalSettings,
+) -> Result<GlobalSettings, String> {
+    settings.ui_scale = clamp_ui_scale(settings.ui_scale);
+    settings.transfers = settings.transfers.clamp(1, 16);
+    settings.checkers = settings.checkers.clamp(1, 32);
+    settings.remote_poll_secs = settings.remote_poll_secs.clamp(10, 300);
+    settings.fallback_sync_mins = settings.fallback_sync_mins.clamp(1, 120);
+    settings.max_delete_count = settings.max_delete_count.clamp(1, 5000);
+    settings.max_delete_percent = settings.max_delete_percent.clamp(1, 100);
+    settings.trash_retention_days = settings.trash_retention_days.clamp(1, 365);
+    settings.low_battery_threshold = settings.low_battery_threshold.clamp(5, 90);
+    if let Some(ref bw) = settings.bandwidth_limit {
+        validate_bandwidth_limit(bw)?;
+    }
+
+    sync_autostart_entry(settings.autostart).map_err(|e| e.to_string())?;
+    let excludes_changed = {
+        let mut cfg = state.coordinator.config.write().await;
+        let changed = cfg.settings.global_excludes != settings.global_excludes;
+        cfg.settings = settings.clone();
+        save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+        changed
+    };
+    state.coordinator.refresh_watchers().await;
+    if excludes_changed {
+        state
+            .coordinator
+            .restart_running_for_filter_change(None)
+            .await;
+    }
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn get_appimage_integration_status(
+    state: State<'_, AppState>,
+) -> Result<AppImageIntegrationStatus, String> {
+    let autostart = state.coordinator.config.read().await.settings.autostart;
+    Ok(get_integration_status(autostart))
+}
+
+#[tauri::command]
+async fn install_appimage_with_setup(
+    state: State<'_, AppState>,
+) -> Result<AppImageIntegrationStatus, String> {
+    let autostart = state.coordinator.config.read().await.settings.autostart;
+    install_via_appimage_setup(autostart)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_uninstall_app_data(
+    state: State<'_, AppState>,
+) -> Result<Vec<UninstallDataPathInfo>, String> {
+    let paths = state.coordinator.paths.clone();
+    tokio::task::spawn_blocking(move || list_gnusync_data_paths(&paths))
+        .await
+        .map_err(|e| format!("Error listando datos de GNUSync: {e}"))
+}
+
+#[tauri::command]
+async fn uninstall_appimage_with_setup(
+    state: State<'_, AppState>,
+    remove_app_data: bool,
+) -> Result<AppImageIntegrationStatus, String> {
+    if remove_app_data {
+        state.coordinator.on_account_disconnected().await;
+    }
+    let status = uninstall_via_appimage_setup(&state.coordinator.paths, remove_app_data)
+        .await
+        .map_err(|e| e.to_string())?;
+    if remove_app_data {
+        // Limpiar estado en memoria sin volver a escribir config.json en disco
+        let mut cfg = state.coordinator.config.write().await;
+        *cfg = AppConfig::default();
+    }
+    Ok(status)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "gnusync=info".into()),
+        )
+        .init();
+
+    let paths = AppPaths::resolve().expect("No se pudieron inicializar directorios XDG de GNUSync");
+    let (cfg, config_recovery_warning) = load_config_with_recovery(&paths);
+    if let Some(ref w) = config_recovery_warning {
+        warn!("{w}");
+    }
+    repair_autostart_if_needed(cfg.settings.autostart);
+
+    let db = Arc::new(HistoryDb::open(&paths.history_db_path()).expect("Error abriendo SQLite"));
+    if let Some(ref w) = config_recovery_warning {
+        let _ = db.record_activity("system", "Sistema", "error", "config.json", 0, "error", Some(w));
+    }
+    let secrets = Arc::new(SecretManager::initialize());
+    let token_coord = Arc::new(OAuthTokenCoordinator::new());
+
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    // Al iniciar sesión con autostart (--minimized), GNOME/Plasma puede tardar unos segundos
+    // en registrar StatusNotifierWatcher en D-Bus. Esperamos brevemente para garantizar el ícono en el tray.
+    let initial_tray_supported = tauri::async_runtime::block_on(async {
+        if has_status_notifier_watcher().await {
+            return true;
+        }
+        if start_minimized {
+            for _ in 0..12 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if has_status_notifier_watcher().await {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    let tray_supported = Arc::new(AtomicBool::new(initial_tray_supported));
+    info!(
+        "Soporte D-Bus StatusNotifierWatcher (System Tray): {initial_tray_supported} (start_minimized={start_minimized})"
+    );
+
+    let (coordinator, watch_rx) = SyncCoordinator::new(
+        paths.clone(),
+        cfg,
+        db,
+        secrets,
+        token_coord,
+        initial_tray_supported,
+    );
+
+    let (dbus_tx, dbus_rx) = mpsc::unbounded_channel();
+    let coord_for_setup = coordinator.clone();
+    let tray_flag_setup = tray_supported.clone();
+    let paths_for_setup = paths;
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(AppState {
+            coordinator: coordinator.clone(),
+            instance_lock: Mutex::new(None),
+            downloads_watcher: Mutex::new(None),
+            tray_supported: tray_supported.clone(),
+        })
+        .setup(move |app| {
+            // Adquirir flock exclusivo DESPUÉS de tauri-plugin-single-instance para que
+            // una segunda apertura primero enfoque la ventana activa antes de salir.
+            match InstanceLock::acquire(&paths_for_setup) {
+                Ok(lock) => {
+                    if let Ok(mut guard) = app.state::<AppState>().instance_lock.lock() {
+                        *guard = Some(lock);
+                    }
+                }
+                Err(e) => {
+                    warn!("Bloqueo flock activo, cerrando instancia duplicada: {e}");
+                    std::process::exit(0);
+                }
+            }
+
+            let handle = app.handle().clone();
+            let sink: Arc<dyn UiEventSink> = Arc::new(TauriUiSink { app: handle.clone() });
+
+            let tray_registered = match tray::setup_tray(&handle, coord_for_setup.clone()) {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("No se pudo registrar el ícono del System Tray al arranque: {e}");
+                    false
+                }
+            };
+
+            if start_minimized && initial_tray_supported && tray_registered {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
+            // Si el panel/tray tardó más en iniciar durante el login, reintentar registro hasta 30s
+            if !initial_tray_supported || !tray_registered {
+                let handle_retry = handle.clone();
+                let coord_retry = coord_for_setup.clone();
+                let tray_flag_retry = tray_flag_setup.clone();
+                tauri::async_runtime::spawn(async move {
+                    for _ in 0..10 {
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                        if has_status_notifier_watcher().await {
+                            let ok = if handle_retry.tray_by_id(tray::TRAY_ID).is_none() {
+                                tray::setup_tray(&handle_retry, coord_retry.clone()).is_ok()
+                            } else {
+                                true
+                            };
+                            if ok {
+                                tray_flag_retry.store(true, Ordering::Relaxed);
+                                coord_retry.set_tray_supported(true).await;
+                                if start_minimized {
+                                    if let Some(win) = handle_retry.get_webview_window("main") {
+                                        let _ = win.hide();
+                                    }
+                                }
+                                info!("System Tray detectado y registrado tras inicio de sesión.");
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+
+            let coord_bg = coord_for_setup.clone();
+            tauri::async_runtime::spawn(async move {
+                coord_bg.set_ui_sink(sink).await;
+                spawn_system_monitor(dbus_tx);
+                coord_bg.refresh_watchers().await;
+                coord_bg.spawn_background_loops(watch_rx, dbus_rx);
+            });
+
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if state.tray_supported.load(Ordering::Relaxed) {
+                    // Ocultar en bandeja del sistema sin detener sincronización
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    // GNOME sin extensión AppIndicator: minimizar en taskbar para evitar "daemon fantasma"
+                    api.prevent_close();
+                    let _ = window.minimize();
+                    let _ = window.emit(
+                        "gnusync:tray-unavailable",
+                        "No se detectó bandeja del sistema (AppIndicator). La ventana se minimizó en la barra de tareas para mantener la sincronización activa.",
+                    );
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap,
+            get_drive_account_profile,
+            parse_oauth_json_file,
+            start_downloads_oauth_watcher,
+            stop_downloads_oauth_watcher,
+            setup_gcloud_project,
+            connect_google_drive,
+            import_existing_rclone_remote,
+            disconnect_account,
+            browse_remote_dirs,
+            create_drive_folder,
+            preview_new_pair,
+            add_sync_pair,
+            update_sync_pair,
+            remove_sync_pair,
+            sync_pair_now,
+            sync_all_now,
+            toggle_pair_pause,
+            pause_all_sync,
+            resume_all_sync,
+            override_context_pause_now,
+            approve_safety_block,
+            recheck_safety_block,
+            safe_merge_safety_block,
+            cancel_safety_block,
+            inspect_why_not_synced,
+            list_activity,
+            list_conflicts,
+            preview_conflict,
+            resolve_conflict,
+            list_trash,
+            restore_from_trash,
+            set_ui_scale,
+            set_autostart,
+            save_settings,
+            get_appimage_integration_status,
+            install_appimage_with_setup,
+            preview_uninstall_app_data,
+            uninstall_appimage_with_setup,
+        ])
+        .run(tauri::generate_context!())
+        .expect("Error ejecutando GNUSync");
+}
