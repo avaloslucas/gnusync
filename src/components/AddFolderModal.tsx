@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -14,7 +14,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import type { PreSyncSummary, RemoteDirEntry, SyncMode } from "../types/gnusync";
+import { SYNC_MODE_OPTIONS, type PreSyncSummary, type RemoteDirEntry, type SyncMode } from "../types/gnusync";
 
 interface AddFolderModalProps {
   onClose: () => void;
@@ -44,19 +44,26 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dirReqSeqRef = useRef(0);
 
   const loadRemoteDirs = async (path: string) => {
+    const seq = ++dirReqSeqRef.current;
     setLoadingDirs(true);
     setError(null);
     try {
       const list = await invoke<RemoteDirEntry[]>("browse_remote_dirs", {
         parentPath: path,
       });
+      if (seq !== dirReqSeqRef.current) return;
       setRemoteDirs(list);
     } catch (e) {
-      setError(`No se pudieron listar carpetas de Drive: ${String(e)}`);
+      if (seq === dirReqSeqRef.current) {
+        setError(`No se pudieron listar carpetas de Drive: ${String(e)}`);
+      }
     } finally {
-      setLoadingDirs(false);
+      if (seq === dirReqSeqRef.current) {
+        setLoadingDirs(false);
+      }
     }
   };
 
@@ -67,15 +74,19 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
   }, [step, remotePath]);
 
   const handlePickLocal = async () => {
-    const selected = await open({
-      directory: true,
-      multiple: false,
-      title: "Seleccioná la carpeta local para sincronizar",
-    });
-    if (selected && typeof selected === "string") {
-      setLocalPath(selected);
-      const base = selected.split("/").filter(Boolean).pop() ?? "Carpeta";
-      setName(base);
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Seleccioná la carpeta local para sincronizar",
+      });
+      if (selected && typeof selected === "string") {
+        setLocalPath(selected);
+        const base = selected.split("/").filter(Boolean).pop() ?? "Carpeta";
+        setName(base);
+      }
+    } catch (e) {
+      setError(`No se pudo abrir el selector de carpetas: ${String(e)}`);
     }
   };
 
@@ -208,7 +219,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                   placeholder="/home/usuario/Documentos"
                   className="icloud-input font-mono text-xs"
                 />
-                <button onClick={handlePickLocal} className="icloud-btn-secondary shrink-0">
+                <button type="button" onClick={handlePickLocal} className="icloud-btn-secondary shrink-0">
                   Explorar…
                 </button>
               </div>
@@ -225,7 +236,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
-              <button onClick={onClose} className="icloud-btn-secondary">
+              <button type="button" onClick={onClose} className="icloud-btn-secondary">
                 Cancelar
               </button>
               <button
@@ -245,6 +256,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
           <div className="space-y-4">
             <div className="flex items-center gap-1 text-xs flex-wrap bg-black/[0.03] dark:bg-white/[0.05] px-3 py-2 rounded-xl">
               <button
+                type="button"
                 onClick={() => setRemotePath("")}
                 className="font-medium text-[#007AFF] hover:underline cursor-pointer"
               >
@@ -256,6 +268,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                   <span key={sub} className="inline-flex items-center gap-1">
                     <ChevronRight className="w-3 h-3 opacity-50" />
                     <button
+                      type="button"
                       onClick={() => setRemotePath(sub)}
                       className="font-medium hover:underline cursor-pointer"
                     >
@@ -279,6 +292,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
               ) : (
                 remoteDirs.map((dir) => (
                   <button
+                    type="button"
                     key={dir.path}
                     onClick={() => setRemotePath(dir.path)}
                     className="w-full flex items-center justify-between px-3.5 py-2.5 text-left text-xs hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition cursor-pointer"
@@ -308,6 +322,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 className="icloud-input text-xs"
               />
               <button
+                type="button"
                 disabled={creatingDir || !newFolderName.trim()}
                 onClick={handleCreateRemoteFolder}
                 className="icloud-btn-secondary shrink-0 text-xs"
@@ -343,55 +358,37 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
         {step === 3 && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {(
-                [
-                  [
-                    "bidirectional",
-                    "Bidireccional (Estilo iCloud)",
-                    "Cambios en PC y Drive se reflejan en ambos lados. Fusión inicial segura.",
-                    ArrowLeftRight,
-                  ],
-                  [
-                    "upload_mirror",
-                    "Local → Drive (Espejo)",
-                    "Drive replica exactamente tu carpeta local (borrados van a Papelera de Drive).",
-                    ArrowRight,
-                  ],
-                  [
-                    "upload_backup",
-                    "Local → Drive (Solo respaldo)",
-                    "Sube nuevos y editados; nunca borra archivos en Drive.",
-                    ArrowRight,
-                  ],
-                  [
-                    "download_mirror",
-                    "Drive → Local (Espejo)",
-                    "Mantiene tu PC como copia exacta de Google Drive.",
-                    ArrowLeft,
-                  ],
-                ] as [SyncMode, string, string, typeof ArrowRight][]
-              ).map(([m, title, desc, Icon]) => (
-                <button
-                  key={m}
-                  onClick={() => {
-                    setMode(m);
-                    setPreview(null);
-                  }}
-                  className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                    mode === m
-                      ? "border-[#007AFF] bg-[#007AFF]/[0.08]"
-                      : "border-black/10 dark:border-white/10 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
-                  }`}
-                >
-                  <div className="flex items-center gap-2 text-xs font-semibold">
-                    <Icon className="w-3.5 h-3.5 text-[#007AFF]" />
-                    {title}
-                  </div>
-                  <p className="text-[0.6875rem] text-black/55 dark:text-white/55 mt-1 leading-snug">
-                    {desc}
-                  </p>
-                </button>
-              ))}
+              {SYNC_MODE_OPTIONS.map(({ mode: m, title, desc }) => {
+                const Icon =
+                  m === "bidirectional"
+                    ? ArrowLeftRight
+                    : m === "download_mirror"
+                    ? ArrowLeft
+                    : ArrowRight;
+                return (
+                  <button
+                    type="button"
+                    key={m}
+                    onClick={() => {
+                      setMode(m);
+                      setPreview(null);
+                    }}
+                    className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                      mode === m
+                        ? "border-[#007AFF] bg-[#007AFF]/[0.08]"
+                        : "border-black/10 dark:border-white/10 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 text-xs font-semibold">
+                      <Icon className="w-3.5 h-3.5 text-[#007AFF]" />
+                      {title}
+                    </div>
+                    <p className="text-[0.6875rem] text-black/55 dark:text-white/55 mt-1 leading-snug">
+                      {desc}
+                    </p>
+                  </button>
+                );
+              })}
             </div>
 
             <label className="flex items-start gap-2.5 p-3 rounded-xl bg-emerald-500/[0.06] border border-emerald-500/20 cursor-pointer">
@@ -439,6 +436,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                   Resumen previo antes de sincronizar
                 </span>
                 <button
+                  type="button"
                   disabled={loadingPreview}
                   onClick={handleRunPreview}
                   className="text-xs font-medium text-[#007AFF] hover:underline cursor-pointer"
@@ -497,6 +495,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 Atrás
               </button>
               <button
+                type="button"
                 disabled={saving}
                 onClick={handleConfirmAdd}
                 className="icloud-btn-primary"

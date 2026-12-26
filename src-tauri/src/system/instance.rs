@@ -82,6 +82,57 @@ pub fn is_running_as_appimage() -> bool {
         .unwrap_or(false)
 }
 
+const APPIMAGE_INJECTED_ENV_VARS: &[&str] = &[
+    "APPDIR",
+    "APPIMAGE",
+    "ARGV0",
+    "OWD",
+    "LD_LIBRARY_PATH",
+    "GTK_DATA_PREFIX",
+    "GTK_EXE_PREFIX",
+    "GTK_PATH",
+    "GTK_IM_MODULE_FILE",
+    "GDK_PIXBUF_MODULE_FILE",
+    "GI_TYPELIB_PATH",
+    "GIO_MODULE_DIR",
+    "GSETTINGS_SCHEMA_DIR",
+];
+
+fn cleaned_xdg_data_dirs() -> Option<String> {
+    let appdir = std::env::var("APPDIR").ok()?;
+    let xdg_dirs = std::env::var("XDG_DATA_DIRS").ok()?;
+    let cleaned: Vec<&str> = xdg_dirs
+        .split(':')
+        .filter(|seg| !seg.is_empty() && !seg.starts_with(&appdir))
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.join(":"))
+    }
+}
+
+/// Elimina las variables inyectadas por `linuxdeploy`/AppImage antes de invocar procesos externos
+/// (`xdg-open`, `appimage-setup`, relanzamiento tras auto-actualización) para evitar colisiones
+/// con librerías o montajes `/tmp/.mount_...` efímeros.
+pub fn clean_appimage_env_std(cmd: &mut std::process::Command) {
+    for var in APPIMAGE_INJECTED_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    if let Some(cleaned) = cleaned_xdg_data_dirs() {
+        cmd.env("XDG_DATA_DIRS", cleaned);
+    }
+}
+
+pub fn clean_appimage_env_tokio(cmd: &mut Command) {
+    for var in APPIMAGE_INJECTED_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    if let Some(cleaned) = cleaned_xdg_data_dirs() {
+        cmd.env("XDG_DATA_DIRS", cleaned);
+    }
+}
+
 const APP_ICON_128_PNG: &[u8] = include_bytes!("../../icons/128x128.png");
 const APP_ICON_256_PNG: &[u8] = include_bytes!("../../icons/128x128@2x.png");
 pub const GTK_APP_ID: &str = "org.gnusync.app";
@@ -487,17 +538,16 @@ pub async fn install_via_appimage_setup(
         )));
     }
 
-    let output = Command::new(&setup_bin)
-        .arg("--install")
+    let mut cmd = Command::new(&setup_bin);
+    cmd.arg("--install")
         .arg(&current)
         .arg("--name")
         .arg("GNUSync")
-        .env_remove("LD_LIBRARY_PATH")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?;
+        .stderr(Stdio::piped());
+    clean_appimage_env_tokio(&mut cmd);
+    let output = cmd.output().await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -578,14 +628,14 @@ pub async fn uninstall_via_appimage_setup(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "GNUSync".to_string());
 
-    let mut child = Command::new(&setup_bin)
-        .arg("--uninstall")
+    let mut cmd = Command::new(&setup_bin);
+    cmd.arg("--uninstall")
         .arg(&target)
-        .env_remove("LD_LIBRARY_PATH")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    clean_appimage_env_tokio(&mut cmd);
+    let mut child = cmd.spawn()?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let answer = if remove_app_data { b"s\n" } else { b"n\n" };

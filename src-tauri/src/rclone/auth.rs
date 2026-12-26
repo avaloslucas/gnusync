@@ -1,6 +1,8 @@
 use crate::config::{atomic_write, AppPaths};
 use crate::rclone::{resolve_rclone_binary, RcloneError};
+use crate::system::instance::clean_appimage_env_tokio;
 use crate::system::secrets::{sanitize_secrets, SecretManager};
+use crate::system::shared_http_client;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fs2::FileExt;
@@ -85,12 +87,13 @@ impl OAuthTokenCoordinator {
         secrets: &SecretManager,
         force_refresh: bool,
     ) -> Result<String, RcloneError> {
-        if !force_refresh {
-            if let Ok(guard) = self.cached_token.lock() {
-                if let Some(ref tok) = *guard {
-                    if !is_token_expiring_soon(tok, 10) {
-                        return Ok(tok.access_token.clone());
-                    }
+        if force_refresh {
+            // Invalidar inmediatamente un token posiblemente revocado antes de intentar refrescar
+            self.invalidate_cache();
+        } else if let Ok(guard) = self.cached_token.lock() {
+            if let Some(ref tok) = *guard {
+                if !is_token_expiring_soon(tok, 10) {
+                    return Ok(tok.access_token.clone());
                 }
             }
         }
@@ -568,9 +571,10 @@ pub async fn run_browser_oauth_flow(
 
     let mut cmd = Command::new(&bin);
     cmd.args(["config", "reconnect", &format!("{REMOTE_NAME}:")]);
+    cmd.kill_on_drop(true);
+    clean_appimage_env_tokio(&mut cmd);
     cmd.env("RCLONE_CONFIG", &tmp_conf);
     cmd.env("RCLONE_ASK_PASSWORD", "false");
-    cmd.env_remove("LD_LIBRARY_PATH");
     if let Some(ref pass) = pass_opt {
         cmd.env("RCLONE_CONFIG_PASS", pass);
     }
@@ -664,14 +668,14 @@ async fn run_native_loopback_oauth(
         url_encode(&code_challenge),
     );
 
-    // Abrir navegador del sistema limpiando LD_LIBRARY_PATH (evita conflictos dentro de AppImage)
+    // Abrir navegador del sistema limpiando variables AppImage (evita conflictos de librerías)
     let mut open_cmd = Command::new("xdg-open");
     open_cmd
         .arg(&auth_url)
-        .env_remove("LD_LIBRARY_PATH")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    clean_appimage_env_tokio(&mut open_cmd);
     let _ = open_cmd.spawn();
 
     info!("Esperando callback OAuth de Google en {redirect_uri} (máx. 180s)");
@@ -734,13 +738,9 @@ async fn run_native_loopback_oauth(
     })??;
 
     // Intercambiar código por access_token + refresh_token en Google OAuth2
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let resp = client
+    let resp = shared_http_client()
         .post("https://oauth2.googleapis.com/token")
+        .timeout(std::time::Duration::from_secs(30))
         .form(&[
             ("code", auth_code.as_str()),
             ("client_id", client_id),

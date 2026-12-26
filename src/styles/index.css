@@ -42,7 +42,7 @@
 }
 
 .icloud-sidebar {
-  @apply bg-[#ECECEE]/85 dark:bg-[#242426]/90 backdrop-blur-xl border-r border-black/[0.06] dark:border-white/[0.07];
+  @apply bg-[#ECECEE] dark:bg-[#242426] border-r border-black/[0.06] dark:border-white/[0.07];
 }
 
 .icloud-btn-primary {

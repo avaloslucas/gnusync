@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
@@ -31,6 +31,7 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
   const [refreshing, setRefreshing] = useState(true);
   const [loadedHistoryOnce, setLoadedHistoryOnce] = useState(false);
   const [loadedTrashOnce, setLoadedTrashOnce] = useState(false);
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);
@@ -38,6 +39,7 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
   }, [query]);
 
   const loadData = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setRefreshing(true);
     try {
       if (subTab === "history") {
@@ -46,30 +48,31 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
           actionFilter: filter === "all" ? null : filter,
           query: debouncedQuery || null,
         });
+        if (seq !== reqSeqRef.current) return;
         setActivity(list);
         setLoadedHistoryOnce(true);
       } else {
         const items = await invoke<TrashItem[]>("list_trash");
+        if (seq !== reqSeqRef.current) return;
         setTrash(items);
         setLoadedTrashOnce(true);
       }
     } catch (e) {
-      showToast("error", String(e));
+      if (seq === reqSeqRef.current) {
+        showToast("error", String(e));
+      }
     } finally {
-      setRefreshing(false);
+      if (seq === reqSeqRef.current) {
+        setRefreshing(false);
+      }
     }
   }, [subTab, filter, debouncedQuery, showToast]);
 
+  // Un solo efecto evita disparar 2 IPC `list_activity` en paralelo al montar o cambiar filtros
+  const liveRefreshSignal = subTab === "history" ? refreshKey : undefined;
   useEffect(() => {
     loadData();
-  }, [loadData]);
-
-  // Refrescar por cambios en vivo solo cuando el usuario está viendo el historial
-  useEffect(() => {
-    if (subTab === "history" && refreshKey) {
-      loadData();
-    }
-  }, [refreshKey, subTab, loadData]);
+  }, [loadData, liveRefreshSignal]);
 
   const handleRestore = async (item: TrashItem) => {
     setRestoringId(item.id);

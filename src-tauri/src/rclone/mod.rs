@@ -23,6 +23,8 @@ pub enum RcloneError {
     AuthExpired,
     #[error("Se superó el umbral de seguridad --max-delete")]
     MaxDeleteExceeded,
+    #[error("Sincronización pausada o cancelada por el usuario")]
+    Cancelled,
 }
 
 /// Resuelve la ruta del sidecar `rclone` embebido:
@@ -79,8 +81,16 @@ pub fn build_rclone_command(
     let bin = resolve_rclone_binary()?;
     let mut cmd = Command::new(bin);
     cmd.args(args);
+    cmd.kill_on_drop(true);
     cmd.env("RCLONE_CONFIG", paths.rclone_conf_path());
     cmd.env("RCLONE_ASK_PASSWORD", "false");
+    // Acotar retención de heap del runtime Go en rclone sin afectar el throughput
+    if std::env::var_os("GOGC").is_none() {
+        cmd.env("GOGC", "50");
+    }
+    if std::env::var_os("GOMEMLIMIT").is_none() {
+        cmd.env("GOMEMLIMIT", "256MiB");
+    }
     if let Some(pass) = secrets.config_passphrase() {
         cmd.env("RCLONE_CONFIG_PASS", pass);
     }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
@@ -26,18 +26,23 @@ import {
   WifiOff,
   Zap,
 } from "lucide-react";
-import { EditFolderModal } from "./EditFolderModal";
-import { ExcludedItemsModal } from "./ExcludedItemsModal";
 import { usePairLiveStats } from "../hooks/liveStatsStore";
 import type {
   FileSyncExplanation,
   GlobalSyncSnapshot,
   PairRuntimeState,
+  PairRuntimeStatus,
   RecoveryAction,
   StructuredError,
   SyncPair,
-  SyncStats,
 } from "../types/gnusync";
+
+const EditFolderModal = lazy(() =>
+  import("./EditFolderModal").then((m) => ({ default: m.EditFolderModal }))
+);
+const ExcludedItemsModal = lazy(() =>
+  import("./ExcludedItemsModal").then((m) => ({ default: m.ExcludedItemsModal }))
+);
 import {
   formatCountdown,
   formatEta,
@@ -72,18 +77,43 @@ export function FoldersView({
     explanation: FileSyncExplanation;
   } | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
-  const [editingPair, setEditingPair] = useState<SyncPair | null>(null);
-  const [excludedModalPair, setExcludedModalPair] = useState<SyncPair | null>(null);
+  const [editingPairId, setEditingPairId] = useState<string | null>(null);
+  const [excludedModalPairId, setExcludedModalPairId] = useState<string | null>(null);
   const [busyPairKey, setBusyPairKey] = useState<string | null>(null);
   const [, setTimeTick] = useState(0);
 
-  // Refrescar etiquetas de tiempo relativo ("hace X min") cada 30 s solo si la ventana está visible
+  const hasSyncedPairs = pairs.some((p) => Boolean(p.last_sync_at || snapshot.pair_meta?.[p.id]?.last_sync_at));
+
+  // Refrescar etiquetas de tiempo relativo ("hace X min") cada 30 s solo si hay pares sincronizados Y ventana visible
   useEffect(() => {
-    const id = window.setInterval(() => {
-      if (!document.hidden) setTimeTick((t) => t + 1);
-    }, 30000);
-    return () => window.clearInterval(id);
-  }, []);
+    if (!hasSyncedPairs) return;
+    let id: number | null = null;
+    const start = () => {
+      if (id === null) {
+        id = window.setInterval(() => setTimeTick((t) => t + 1), 30000);
+      }
+    };
+    const stop = () => {
+      if (id !== null) {
+        window.clearInterval(id);
+        id = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        setTimeTick((t) => t + 1);
+        start();
+      }
+    };
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [hasSyncedPairs]);
 
   const handleTogglePause = async (pair: SyncPair) => {
     const key = `pause:${pair.id}`;
@@ -289,7 +319,7 @@ export function FoldersView({
               sincronizala en modo Bidireccional o Unidireccional con Google Drive.
             </p>
           </div>
-          <button onClick={onAddFolder} className="icloud-btn-primary">
+          <button type="button" onClick={onAddFolder} className="icloud-btn-primary">
             <Plus className="w-4 h-4" />
             Vincular primera carpeta
           </button>
@@ -313,7 +343,7 @@ export function FoldersView({
                 pair={pair}
                 runtime={rt}
                 isGloballyPaused={isGloballyPaused}
-                busyKey={busyPairKey}
+                isCardBusy={busyPairKey !== null && busyPairKey.endsWith(`:${pair.id}`)}
                 confirmingRemove={confirmRemoveId === pair.id}
                 inspectExplanation={
                   inspectResult?.pairId === pair.id ? inspectResult.explanation : null
@@ -321,14 +351,14 @@ export function FoldersView({
                 onDismissInspect={() => setInspectResult(null)}
                 onSyncNow={() => handleSyncNow(pair, false)}
                 onForceResync={() => handleSyncNow(pair, true)}
-                onEdit={() => setEditingPair(pair)}
+                onEdit={() => setEditingPairId(pair.id)}
                 onTogglePause={() => handleTogglePause(pair)}
                 onToggleProtect={() => handleToggleProtectDeletes(pair)}
                 onOpenLocal={() => safeOpenLocal(pair.local_path)}
                 onOpenDriveWeb={safeOpenDriveWeb}
                 onReconnectOAuth={onOpenOAuthUpgrade}
                 onInspectWhy={() => handleInspectFile(pair)}
-                onShowExcluded={() => setExcludedModalPair(pair)}
+                onShowExcluded={() => setExcludedModalPairId(pair.id)}
                 onReviewSafety={() => {
                   if (rt?.pending_approval) {
                     onOpenSafetyApproval(pair.id);
@@ -348,31 +378,53 @@ export function FoldersView({
         </div>
       )}
 
-      {editingPair && (
-        <EditFolderModal
-          pair={editingPair}
-          onClose={() => setEditingPair(null)}
-          onSaved={onRefresh}
-          showToast={showToast}
-        />
-      )}
+      <Suspense fallback={null}>
+        {(() => {
+          const editingRaw = editingPairId
+            ? pairs.find((p) => p.id === editingPairId) ?? null
+            : null;
+          return editingRaw ? (
+            <EditFolderModal
+              pair={editingRaw}
+              onClose={() => setEditingPairId(null)}
+              onSaved={onRefresh}
+              showToast={showToast}
+            />
+          ) : null;
+        })()}
 
-      {excludedModalPair && (
-        <ExcludedItemsModal
-          pair={excludedModalPair}
-          onClose={() => setExcludedModalPair(null)}
-          onOpenEditExcludes={() => setEditingPair(excludedModalPair)}
-        />
-      )}
+        {(() => {
+          const exclRaw = excludedModalPairId
+            ? pairs.find((p) => p.id === excludedModalPairId) ?? null
+            : null;
+          if (!exclRaw) return null;
+          const liveMeta = snapshot.pair_meta?.[exclRaw.id];
+          const liveExclPair: SyncPair = liveMeta
+            ? {
+                ...exclRaw,
+                last_sync_at: liveMeta.last_sync_at,
+                skipped_gdocs_count: liveMeta.skipped_gdocs_count,
+                skipped_excluded_count: liveMeta.skipped_excluded_count,
+              }
+            : exclRaw;
+          return (
+            <ExcludedItemsModal
+              pair={liveExclPair}
+              onClose={() => setExcludedModalPairId(null)}
+              onOpenEditExcludes={() => setEditingPairId(liveExclPair.id)}
+            />
+          );
+        })()}
+      </Suspense>
     </div>
   );
 }
 
-function PairCard({
+const PairCard = memo(function PairCard({
   pair,
   runtime,
   isGloballyPaused,
-  busyKey,
+  isCardBusy,
   confirmingRemove,
   inspectExplanation,
   onDismissInspect,
@@ -394,7 +446,7 @@ function PairCard({
   pair: SyncPair;
   runtime?: PairRuntimeState;
   isGloballyPaused: boolean;
-  busyKey: string | null;
+  isCardBusy: boolean;
   confirmingRemove: boolean;
   inspectExplanation: FileSyncExplanation | null;
   onDismissInspect: () => void;
@@ -413,11 +465,10 @@ function PairCard({
   onCancelRemove: () => void;
   onConfirmRemove: () => void;
 }) {
-  const status = runtime?.status ?? (pair.paused ? "paused" : "idle");
+  const status: PairRuntimeStatus = runtime?.status ?? (pair.paused ? "paused" : "idle");
   const isSyncing = status === "syncing";
   const isQueued = status === "queued";
   const isApproval = status === "awaiting_approval";
-  const isCardBusy = busyKey !== null && busyKey.endsWith(`:${pair.id}`);
 
   const ModeIcon =
     pair.mode === "bidirectional"
@@ -553,22 +604,21 @@ function PairCard({
       {isSyncing && (
         <PairProgressBar
           pairId={pair.id}
-          fallbackStats={runtime?.stats ?? null}
           fallbackMessage={runtime?.status_message ?? null}
         />
       )}
 
       {/* Alerta de Escudo Anti-Borrado */}
       {isApproval && (
-        <div className="rounded-xl bg-amber-500/12 border border-amber-500/30 p-3 flex items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-200">
+        <div className="rounded-xl bg-amber-500/12 border border-amber-500/30 p-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-200 min-w-0 flex-1">
             <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
               {runtime?.status_message ??
                 "El Escudo Anti-Borrado detuvo esta sincronización por seguridad."}
             </span>
           </div>
-          <button onClick={onReviewSafety} className="icloud-btn-primary text-xs py-1.5 shrink-0">
+          <button type="button" onClick={onReviewSafety} className="icloud-btn-primary text-xs py-1.5 shrink-0">
             Revisar borrados
           </button>
         </div>
@@ -662,16 +712,17 @@ function PairCard({
 
       {/* Confirmación segura de desvinculación */}
       {confirmingRemove && (
-        <div className="rounded-xl bg-black/[0.04] dark:bg-white/[0.06] p-3 flex items-center justify-between gap-3 text-xs">
+        <div className="rounded-xl bg-black/[0.04] dark:bg-white/[0.06] p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
           <span>
             ¿Desvincular <strong>{pair.name}</strong>? Tus archivos locales y en Google
             Drive <strong>no se borrarán</strong>.
           </span>
           <div className="flex items-center gap-2 shrink-0">
-            <button onClick={onCancelRemove} className="icloud-btn-secondary text-xs py-1">
+            <button type="button" onClick={onCancelRemove} className="icloud-btn-secondary text-xs py-1">
               Cancelar
             </button>
             <button
+              type="button"
               onClick={onConfirmRemove}
               className="px-3 py-1 rounded-xl text-xs font-medium bg-red-600 hover:bg-red-700 text-white cursor-pointer"
             >
@@ -682,7 +733,7 @@ function PairCard({
       )}
     </div>
   );
-}
+});
 
 function PairErrorBanner({
   status,
@@ -690,7 +741,7 @@ function PairErrorBanner({
   fallbackMessage,
   onAction,
 }: {
-  status: string;
+  status: PairRuntimeStatus;
   error: StructuredError | null;
   fallbackMessage: string | null;
   onAction: (action: RecoveryAction) => void;
@@ -781,7 +832,7 @@ function StatusPill({
   status,
   lastSyncAt,
 }: {
-  status: string;
+  status: PairRuntimeStatus;
   lastSyncAt: string | null;
 }) {
   switch (status) {
@@ -868,15 +919,12 @@ function StatusPill({
 
 function PairProgressBar({
   pairId,
-  fallbackStats,
   fallbackMessage,
 }: {
   pairId: string;
-  fallbackStats: SyncStats | null;
   fallbackMessage: string | null;
 }) {
-  const live = usePairLiveStats(pairId);
-  const stats = live ?? fallbackStats;
+  const stats = usePairLiveStats(pairId);
   const pct =
     stats && stats.total_bytes > 0
       ? Math.min(100, Math.round((stats.bytes / stats.total_bytes) * 100))

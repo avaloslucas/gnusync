@@ -149,6 +149,7 @@ export function SafetyApprovalModal({
 
         <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-black/[0.06] dark:border-white/[0.08] shrink-0">
           <button
+            type="button"
             disabled={busyAction !== null}
             onClick={() =>
               runAction(
@@ -168,6 +169,7 @@ export function SafetyApprovalModal({
           </button>
 
           <button
+            type="button"
             disabled={busyAction !== null}
             onClick={() =>
               runAction(
@@ -189,6 +191,7 @@ export function SafetyApprovalModal({
           {isCircuitBreaker ? (
             <>
               <button
+                type="button"
                 disabled={busyAction !== null}
                 onClick={() =>
                   runAction(
@@ -210,6 +213,7 @@ export function SafetyApprovalModal({
 
               {isMountChange && (
                 <button
+                  type="button"
                   disabled={busyAction !== null}
                   onClick={() =>
                     runAction(
@@ -232,6 +236,7 @@ export function SafetyApprovalModal({
             </>
           ) : (
             <button
+              type="button"
               disabled={busyAction !== null}
               onClick={() =>
                 runAction(

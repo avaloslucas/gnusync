@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -12,6 +12,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   WifiOff,
   Zap,
   ChevronDown,
@@ -35,6 +36,8 @@ interface SidebarProps {
   onRetryProfile: () => void;
   snapshot: GlobalSyncSnapshot;
   hasActivePairs: boolean;
+  updateAvailableVersion?: string | null;
+  onOpenUpdate?: () => void;
   onPauseGlobal: (dur: PauseDurationOption) => void;
   onResumeGlobal: () => void;
   onSyncAll: () => void;
@@ -42,7 +45,7 @@ interface SidebarProps {
   onStatusClick: () => void;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   activeTab,
   onSelectTab,
   account,
@@ -51,6 +54,8 @@ export function Sidebar({
   onRetryProfile,
   snapshot,
   hasActivePairs,
+  updateAvailableVersion = null,
+  onOpenUpdate,
   onPauseGlobal,
   onResumeGlobal,
   onSyncAll,
@@ -80,13 +85,45 @@ export function Sidebar({
     };
   }, [pauseMenuOpen]);
 
-  // Refrescar el contador regresivo de pausa cada 30 s solo si hay pausa temporal activa
+  const isContextPaused = Boolean(snapshot.context_paused_reason);
+  const isPaused = snapshot.global_paused || isContextPaused;
+
+  // Cerrar el menú de pausa si el estado pasa a pausado (ej. desde el tray o D-Bus)
+  useEffect(() => {
+    if (isPaused && pauseMenuOpen) {
+      setPauseMenuOpen(false);
+    }
+  }, [isPaused, pauseMenuOpen]);
+
+  // Refrescar el contador regresivo de pausa cada 30 s solo si hay pausa temporal Y ventana visible
   useEffect(() => {
     if (!snapshot.paused_until) return;
-    const id = window.setInterval(() => {
-      if (!document.hidden) setClockTick((t) => t + 1);
-    }, 30000);
-    return () => window.clearInterval(id);
+    let id: number | null = null;
+    const start = () => {
+      if (id === null) {
+        id = window.setInterval(() => setClockTick((t) => t + 1), 30000);
+      }
+    };
+    const stop = () => {
+      if (id !== null) {
+        window.clearInterval(id);
+        id = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        setClockTick((t) => t + 1);
+        start();
+      }
+    };
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [snapshot.paused_until]);
 
   const { syncingCount, approvalCount, errorCount, offlineCount, attentionCount } = useMemo(() => {
@@ -115,8 +152,6 @@ export function Sidebar({
   const usedPct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
   const trashedPct = total > 0 ? Math.min(100 - usedPct, (trashed / total) * 100) : 0;
 
-  const isContextPaused = Boolean(snapshot.context_paused_reason);
-  const isPaused = snapshot.global_paused || isContextPaused;
   const countdown = formatCountdown(snapshot.paused_until);
   const hasCriticalStatus =
     snapshot.auth_expired ||
@@ -244,6 +279,18 @@ export function Sidebar({
 
       {/* Footer de estado y pausa con temporizador (prioridad consistente con Tray) */}
       <div className="space-y-2 pt-3 border-t border-black/[0.06] dark:border-white/[0.07]">
+        {updateAvailableVersion && onOpenUpdate && (
+          <button
+            type="button"
+            onClick={onOpenUpdate}
+            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-[#007AFF]/12 text-[#007AFF] hover:bg-[#007AFF]/18 transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
+          >
+            <span className="inline-flex items-center gap-1.5 truncate">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              Actualizar a v{updateAvailableVersion}
+            </span>
+          </button>
+        )}
         <button
           type="button"
           onClick={hasCriticalStatus ? onStatusClick : undefined}
@@ -416,7 +463,7 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});
 
 function NavButton({
   active,

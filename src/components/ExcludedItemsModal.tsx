@@ -103,7 +103,8 @@ export function ExcludedItemsModal({
         <div className="flex items-start justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h3 className="text-base font-semibold truncate">
-              Omitidos por reglas · {pair.name} ({items.length})
+              Omitidos por reglas · {pair.name}
+              {!loading ? ` (${items.length})` : ""}
             </h3>
             <p className="text-xs text-black/60 dark:text-white/60 mt-0.5 font-mono truncate select-text">
               {pair.local_path}
@@ -137,8 +138,18 @@ export function ExcludedItemsModal({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Buscar archivo, carpeta o regla…"
-              className="icloud-input pl-9 text-xs"
+              className="icloud-input pl-9 pr-8 text-xs"
             />
+            {query && (
+              <button
+                type="button"
+                aria-label="Limpiar búsqueda"
+                onClick={() => setQuery("")}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 text-black/50 dark:text-white/50 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
           <div className="flex flex-wrap gap-1">
             {(
@@ -207,6 +218,16 @@ export function ExcludedItemsModal({
             ))
           )}
         </div>
+
+        {!loading && !error && (items.length >= 500 || pair.skipped_excluded_count > items.length) && (
+          <p className="text-[0.6875rem] text-black/60 dark:text-white/60 shrink-0">
+            Mostrando los primeros {items.length} elementos omitidos
+            {pair.skipped_excluded_count > items.length
+              ? ` (total aproximado detectado: ${pair.skipped_excluded_count})`
+              : ""}
+            .
+          </p>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-black/[0.06] dark:border-white/[0.08] shrink-0">
           <button

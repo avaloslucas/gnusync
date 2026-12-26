@@ -3,12 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 
 export const UI_SCALE_MIN = 80;
 export const UI_SCALE_MAX = 130;
-export const UI_SCALE_STEP = 10;
-export const UI_SCALE_DEFAULT = 100;
+const UI_SCALE_STEP = 10;
+const UI_SCALE_DEFAULT = 100;
 
 const STORAGE_KEY = "gnusync:ui-scale";
 
-export function clampUiScale(value: number): number {
+function clampUiScale(value: number): number {
   if (!Number.isFinite(value)) return UI_SCALE_DEFAULT;
   const snapped = Math.round(value / UI_SCALE_STEP) * UI_SCALE_STEP;
   return Math.max(UI_SCALE_MIN, Math.min(UI_SCALE_MAX, snapped));
@@ -37,10 +37,8 @@ function applyScaleToDom(scale: number) {
  * Aplica la escala persistida de forma síncrona antes de montar React
  * para evitar parpadeos (FOUC) al abrir la ventana.
  */
-export function applyInitialUiScale(): number {
-  const initial = readStoredScale();
-  applyScaleToDom(initial);
-  return initial;
+export function applyInitialUiScale(): void {
+  applyScaleToDom(readStoredScale());
 }
 
 export function useUiScale(persistedScale?: number) {
@@ -158,6 +156,5 @@ export function useUiScale(persistedScale?: number) {
     zoomIn,
     zoomOut,
     resetScale,
-    setScale: (value: number) => updateScale(value, true),
   };
 }

@@ -30,10 +30,16 @@ export function useGNUSync() {
   const [loading, setLoading] = useState(true);
 
   const nextToastId = useRef(1);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
   const lastProfileFetchAt = useRef(0);
   const lastAccountKey = useRef<string | null>(null);
 
   const dismissToast = useCallback((id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
@@ -45,12 +51,28 @@ export function useGNUSync() {
         return [...deduped.slice(-2), { id, kind, text }];
       });
       const ms = kind === "error" ? 9000 : 5000;
-      window.setTimeout(() => {
+      const timer = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, ms);
+      toastTimersRef.current.set(id, timer);
     },
     []
   );
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const clearDetectedOAuthJson = useCallback(() => {
+    setDetectedOAuthJson(null);
+  }, []);
 
   const fetchProfile = useCallback(async () => {
     setProfileError(false);
@@ -162,7 +184,7 @@ export function useGNUSync() {
     profileError,
     retryProfile: fetchProfile,
     detectedOAuthJson,
-    clearDetectedOAuthJson: () => setDetectedOAuthJson(null),
+    clearDetectedOAuthJson,
     toasts,
     showToast,
     dismissToast,

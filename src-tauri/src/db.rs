@@ -66,7 +66,8 @@ impl HistoryDb {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.pragma_update(None, "cache_size", -8000)?;
+        conn.pragma_update(None, "cache_size", -2000)?;
+        conn.pragma_update(None, "journal_size_limit", 4_194_304)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(
             "
@@ -555,6 +556,13 @@ impl HistoryDb {
             params![cutoff_ts],
         )?;
         Ok(deleted)
+    }
+
+    /// Trunca el archivo WAL y optimiza estadísticas de índices tras mantenimiento periódico.
+    pub fn maintenance_checkpoint(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+        }
     }
 }
 

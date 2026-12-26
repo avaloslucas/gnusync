@@ -267,13 +267,27 @@ impl FilterEngine {
     }
 
     pub fn matching_rule(&self, rel_path: &Path) -> Option<FilterRule> {
-        let s = rel_path.to_string_lossy().replace('\\', "/");
+        self.matching_rule_entry(rel_path, true)
+    }
+
+    pub fn matching_rule_entry(&self, rel_path: &Path, is_dir: bool) -> Option<FilterRule> {
+        let s = rel_path.to_string_lossy();
+        #[cfg(unix)]
         let clean = s.trim_start_matches('/');
+        #[cfg(not(unix))]
+        let replaced = s.replace('\\', "/");
+        #[cfg(not(unix))]
+        let clean = replaced.trim_start_matches('/');
         if clean.is_empty() {
             return None;
         }
+        let dir_probe = if is_dir {
+            Some(format!("{clean}/"))
+        } else {
+            None
+        };
         for (rule, gs) in &self.per_rule_globs {
-            if gs.is_match(clean) || gs.is_match(format!("{clean}/")) {
+            if gs.is_match(clean) || dir_probe.as_deref().is_some_and(|p| gs.is_match(p)) {
                 return Some(rule.clone());
             }
         }
@@ -355,7 +369,7 @@ impl FilterEngine {
             }
         }
 
-        if let Some(rule) = self.matching_rule(rel) {
+        if let Some(rule) = self.matching_rule_entry(rel, file_path.is_dir()) {
             let origin = match rule.source.as_str() {
                 "internal" => "protección interna de GNUSync",
                 "global" => "regla global",
@@ -565,17 +579,18 @@ pub fn list_excluded_items_in_folder(
         let is_dir = entry.file_type().is_dir();
         let rel = entry.path().strip_prefix(local_path).unwrap_or(entry.path());
         if filters.is_excluded_entry(rel, is_dir) {
-            if items.len() < max_items {
-                let (rule, source) = filters
-                    .matching_rule(rel)
-                    .map(|r| (r.pattern, r.source))
-                    .unwrap_or_else(|| ("exclusión".into(), "global".into()));
-                items.push(ExcludedItemInfo {
-                    rel_path: rel.to_string_lossy().to_string(),
-                    is_dir,
-                    rule,
-                    source,
-                });
+            let (rule, source) = filters
+                .matching_rule_entry(rel, is_dir)
+                .map(|r| (r.pattern, r.source))
+                .unwrap_or_else(|| ("exclusión".into(), "global".into()));
+            items.push(ExcludedItemInfo {
+                rel_path: rel.to_string_lossy().to_string(),
+                is_dir,
+                rule,
+                source,
+            });
+            if items.len() >= max_items {
+                break;
             }
             if is_dir {
                 it.skip_current_dir();
@@ -943,7 +958,7 @@ pub fn cleanup_empty_backup_dir(backup_dir: &Path) {
 }
 
 /// Purga elementos de la Papelera de Recuperación más antiguos que `retention_days`
-/// tanto en disco como en SQLite, y poda `activity_log` para evitar crecimiento ilimitado.
+/// tanto en disco como en SQLite, poda `activity_log` y compacta el WAL SQLite.
 pub fn purge_expired_trash_and_logs(db: &HistoryDb, retention_days: u32) -> usize {
     let days = retention_days.max(1) as i64;
     let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
@@ -954,8 +969,30 @@ pub fn purge_expired_trash_and_logs(db: &HistoryDb, retention_days: u32) -> usiz
             let p = Path::new(&item.backup_path);
             if p.is_file() {
                 let _ = fs::remove_file(p);
-                if let Some(parent) = p.parent() {
-                    cleanup_empty_backup_dir(parent);
+                // Limpiar subcarpetas vacías ascendentes hasta el contenedor raíz de papelera
+                let mut parent = p.parent();
+                let mut depth = 0usize;
+                while let Some(dir) = parent {
+                    if depth >= 16 {
+                        break;
+                    }
+                    depth += 1;
+                    let is_trash_root = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n == "trash" || n == ".gnusync-trash" || n.starts_with("gnusync-trash-"))
+                        .unwrap_or(false);
+                    if is_trash_root {
+                        break;
+                    }
+                    let is_empty = fs::read_dir(dir)
+                        .map(|mut it| it.next().is_none())
+                        .unwrap_or(false);
+                    if is_empty && fs::remove_dir(dir).is_ok() {
+                        parent = dir.parent();
+                    } else {
+                        break;
+                    }
                 }
             }
             if db.delete_trash_record(&item.id).is_ok() {
@@ -965,6 +1002,7 @@ pub fn purge_expired_trash_and_logs(db: &HistoryDb, retention_days: u32) -> usiz
     }
 
     let _ = db.prune_activity_log(5000);
+    db.maintenance_checkpoint();
     purged
 }
 
@@ -1175,6 +1213,7 @@ fn move_to_recovery_trash(
 }
 
 /// Detecta archivos con sufijo `.conflict-` creados por `rclone bisync` en la carpeta local.
+#[cfg(test)]
 pub fn scan_local_conflict_files(pair: &SyncPair, filters: &FilterEngine) -> Vec<(String, String, PathBuf, PathBuf)> {
     let base = Path::new(&pair.local_path);
     inspect_local_folder_and_conflicts(base, filters, true)

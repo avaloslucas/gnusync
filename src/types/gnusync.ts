@@ -79,7 +79,7 @@ export interface AppConfig {
   settings: GlobalSettings;
 }
 
-export interface TransferItem {
+interface TransferItem {
   name: string;
   size: number;
   bytes: number;
@@ -101,7 +101,7 @@ export interface SyncStats {
   transferring: TransferItem[];
 }
 
-export interface DryRunChange {
+interface DryRunChange {
   action: string;
   side: "local" | "remote" | "unknown";
   path: string;
@@ -141,8 +141,6 @@ export type ErrorCode =
   | "bisync_needs_resync"
   | "bisync_lock_stale"
   | "config_decrypt_failed"
-  | "safety_block"
-  | "inotify_limit_reached"
   | "unknown";
 
 export type RecoveryAction =
@@ -168,13 +166,12 @@ export interface PairRuntimeState {
   status: PairRuntimeStatus;
   status_message: string | null;
   last_error?: StructuredError | null;
-  stats: SyncStats | null;
   pending_approval: PendingSafetyApproval | null;
   watched_dirs: number;
   watcher_warning: string | null;
 }
 
-export interface SystemContextState {
+interface SystemContextState {
   tray_supported: boolean;
   on_metered_network: boolean;
   on_battery: boolean;
@@ -230,7 +227,7 @@ export interface TrashItem {
   restored: boolean;
 }
 
-export interface PairSyncMeta {
+interface PairSyncMeta {
   last_sync_at: string | null;
   skipped_gdocs_count: number;
   skipped_excluded_count: number;
@@ -241,6 +238,29 @@ export interface ExcludedItemInfo {
   is_dir: boolean;
   rule: string;
   source: string;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  published_at: string | null;
+  asset_name: string | null;
+  download_url: string | null;
+  asset_size: number | null;
+  checksum_url: string | null;
+  can_auto_update: boolean;
+}
+
+export interface UpdateProgress {
+  stage: "downloading" | "verifying" | "installing" | "restarting" | string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percentage: number;
+  message: string;
 }
 
 export interface GlobalSyncSnapshot {
@@ -296,7 +316,7 @@ export interface OAuthClientCredentials {
   source_file: string | null;
 }
 
-export interface DriveQuota {
+interface DriveQuota {
   total: number | null;
   used: number | null;
   trashed: number | null;
@@ -332,9 +352,35 @@ export interface BootstrapPayload {
   gcloud: GcloudStatus;
 }
 
+export const SYNC_MODE_OPTIONS: ReadonlyArray<{
+  mode: SyncMode;
+  title: string;
+  desc: string;
+}> = [
+  {
+    mode: "bidirectional",
+    title: "Bidireccional (Estilo iCloud)",
+    desc: "Cambios en PC y Drive se reflejan en ambos lados. Fusión inicial segura.",
+  },
+  {
+    mode: "upload_mirror",
+    title: "Local → Drive (Espejo)",
+    desc: "Drive replica exactamente tu carpeta local (borrados van a Papelera de Drive).",
+  },
+  {
+    mode: "upload_backup",
+    title: "Local → Drive (Solo respaldo)",
+    desc: "Sube nuevos y editados; nunca borra archivos en Drive.",
+  },
+  {
+    mode: "download_mirror",
+    title: "Drive → Local (Espejo)",
+    desc: "Mantiene tu PC como copia exacta de Google Drive.",
+  },
+];
+
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes == null || bytes < 0) return "0 B";
-  if (bytes === 0) return "0 B";
+  if (!bytes || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
   const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const val = bytes / Math.pow(1024, idx);

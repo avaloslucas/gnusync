@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -6,6 +6,7 @@ import {
   BatteryCharging,
   Bell,
   Download,
+  ExternalLink,
   Gauge,
   Info,
   KeyRound,
@@ -13,15 +14,17 @@ import {
   Loader2,
   LogOut,
   Mail,
+  RefreshCw,
   RotateCcw,
   Save,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Wifi,
   X,
   Zap,
 } from "lucide-react";
-import pkg from "../../package.json";
+import { version as appVersion } from "../../package.json";
 import { UI_SCALE_MAX, UI_SCALE_MIN } from "../hooks/useUiScale";
 import type {
   AccountConfig,
@@ -30,6 +33,7 @@ import type {
   SecretBackendInfo,
   ThemeMode,
   UninstallDataPathInfo,
+  UpdateInfo,
 } from "../types/gnusync";
 import { formatBytes } from "../types/gnusync";
 
@@ -93,10 +97,15 @@ interface SettingsViewProps {
   onZoomIn: () => void;
   onZoomOut: () => void;
   onResetScale: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
   onSaved: () => void;
   onPatchLocalSettings: (partial: Partial<GlobalSettings>) => void;
   onOpenOAuthUpgrade: () => void;
   onDisconnected: () => void;
+  updateInfo: UpdateInfo | null;
+  checkingUpdates: boolean;
+  onCheckUpdates: () => void;
+  onOpenUpdateModal: () => void;
   showToast: (kind: "info" | "success" | "warn" | "error", text: string) => void;
 }
 
@@ -110,10 +119,15 @@ export function SettingsView({
   onZoomIn,
   onZoomOut,
   onResetScale,
+  onDirtyChange,
   onSaved,
   onPatchLocalSettings,
   onOpenOAuthUpgrade,
   onDisconnected,
+  updateInfo,
+  checkingUpdates,
+  onCheckUpdates,
+  onOpenUpdateModal,
   showToast,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<GlobalSettings>(settings);
@@ -127,6 +141,7 @@ export function SettingsView({
   const [setupBusy, setSetupBusy] = useState(false);
   const [uninstallMode, setUninstallMode] = useState<"keep" | "wipe" | null>(null);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
   const [showUninstallModal, setShowUninstallModal] = useState(false);
   const [uninstallDataPaths, setUninstallDataPaths] = useState<UninstallDataPathInfo[]>([]);
   const [loadingUninstallPreview, setLoadingUninstallPreview] = useState(false);
@@ -237,13 +252,20 @@ export function SettingsView({
 
   isDirtyRef.current = isDirty;
 
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [isDirty, onDirtyChange]);
+
   const handleDiscard = () => {
     setDraft(settings);
     setNumText(makeNumericStrings(settings));
     setExcludesText(settings.global_excludes.join("\n"));
   };
 
-  const handleSave = async () => {
+  const handleSave = useCallback(async () => {
     setSaving(true);
     try {
       const clampedNums = {
@@ -275,6 +297,8 @@ export function SettingsView({
       };
       await invoke("save_settings", { settings: updated });
       isDirtyRef.current = false;
+      onDirtyChange?.(false);
+      onPatchLocalSettings(updated);
       setNumText(makeNumericStrings(updated));
       showToast("success", "Ajustes guardados y aplicados.");
       onSaved();
@@ -283,19 +307,23 @@ export function SettingsView({
     } finally {
       setSaving(false);
     }
-  };
+  }, [draft, excludesText, numText, onDirtyChange, onPatchLocalSettings, onSaved, showToast, uiScale]);
 
-  // Atajo Ctrl+S para guardar ajustes pendientes
+  const handleSaveRef = useRef(handleSave);
+  handleSaveRef.current = handleSave;
+
+  // Atajo Ctrl+S para guardar ajustes pendientes (sin re-registrar listener en cada tecla)
   useEffect(() => {
+    if (!isDirty || saving) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && isDirty && !saving) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        handleSave();
+        handleSaveRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, [isDirty, saving]);
 
   const handleInstallAppImage = async () => {
     setSetupBusy(true);
@@ -361,13 +389,21 @@ export function SettingsView({
   };
 
   const handleDisconnect = async () => {
+    setDisconnecting(true);
     try {
       await invoke("disconnect_account");
+      setConfirmDisconnect(false);
       showToast("info", "Cuenta de Google Drive desconectada.");
       onDisconnected();
     } catch (e) {
       showToast("error", String(e));
+    } finally {
+      setDisconnecting(false);
     }
+  };
+
+  const safeOpenExternal = (url: string, label: string) => {
+    openUrl(url).catch((e) => showToast("error", `No se pudo abrir ${label}: ${String(e)}`));
   };
 
   return (
@@ -464,6 +500,7 @@ export function SettingsView({
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
+                disabled={disconnecting}
                 onClick={() => setConfirmDisconnect(false)}
                 className="icloud-btn-secondary text-xs py-1"
               >
@@ -471,13 +508,12 @@ export function SettingsView({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setConfirmDisconnect(false);
-                  handleDisconnect();
-                }}
-                className="px-3 py-1 rounded-xl text-xs font-medium bg-red-600 hover:bg-red-700 text-white cursor-pointer"
+                disabled={disconnecting}
+                onClick={handleDisconnect}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-medium bg-red-600 hover:bg-red-700 text-white cursor-pointer disabled:opacity-50"
               >
-                Sí, desconectar
+                {disconnecting && <Loader2 className="w-3 h-3 animate-spin" />}
+                {disconnecting ? "Desconectando…" : "Sí, desconectar"}
               </button>
             </div>
           </div>
@@ -832,32 +868,68 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* Acerca de */}
-      <section className="icloud-card p-5 space-y-2.5">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <Info className="w-4 h-4 text-[#007AFF]" />
-          Acerca de
+      {/* Acerca de y Actualizaciones */}
+      <section className="icloud-card p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <Info className="w-4 h-4 text-[#007AFF]" />
+            Acerca de y Actualizaciones
+          </div>
+          {updateInfo?.update_available ? (
+            <button
+              type="button"
+              onClick={onOpenUpdateModal}
+              className="icloud-btn-primary text-xs py-1.5"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Actualizar a v{updateInfo.latest_version}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={checkingUpdates}
+              onClick={onCheckUpdates}
+              className="icloud-btn-secondary text-xs py-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
+              {checkingUpdates ? "Buscando…" : "Buscar actualizaciones"}
+            </button>
+          )}
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs select-text">
           <div className="space-y-1">
             <p className="font-semibold text-sm">
               GNUSync{" "}
               <span className="text-xs font-normal text-black/60 dark:text-white/60">
-                v{pkg.version}
+                v{appVersion}
               </span>
             </p>
             <p className="text-black/75 dark:text-white/75">
               Autor: <span className="font-medium">Avalos Lucas Serafín</span>
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => openUrl("mailto:avaloslucas@gmail.com").catch(() => {})}
-            className="inline-flex items-center gap-1.5 text-xs text-[#007AFF] hover:underline font-mono cursor-pointer"
-          >
-            <Mail className="w-3.5 h-3.5" />
-            avaloslucas@gmail.com
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() =>
+                safeOpenExternal("https://github.com/avaloslucas/GNUSync", "GitHub")
+              }
+              className="inline-flex items-center gap-1 text-xs text-[#007AFF] hover:underline font-mono cursor-pointer"
+            >
+              github.com/avaloslucas/GNUSync
+              <ExternalLink className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                safeOpenExternal("mailto:avaloslucas@gmail.com", "el cliente de correo")
+              }
+              className="inline-flex items-center gap-1.5 text-xs text-[#007AFF] hover:underline font-mono cursor-pointer"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              avaloslucas@gmail.com
+            </button>
+          </div>
         </div>
       </section>
 

@@ -46,10 +46,18 @@ export function OnboardingView({
   const [sourceJsonPath, setSourceJsonPath] = useState<string | null>(null);
   const [secureDeleteJson, setSecureDeleteJson] = useState(true);
   const [watchingDownloads, setWatchingDownloads] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [gcloudBusy, setGcloudBusy] = useState(false);
   const [createdProject, setCreatedProject] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const busy = busyAction !== null;
+
+  const safeOpenUrl = (url: string) => {
+    openUrl(url).catch((e) =>
+      showToast("error", `No se pudo abrir el enlace en el navegador: ${String(e)}`)
+    );
+  };
 
   // Activar vigilancia automática de ~/Descargas mientras el asistente está abierto
   useEffect(() => {
@@ -106,7 +114,7 @@ export function OnboardingView({
   };
 
   const handleConnect = async (useShared: boolean) => {
-    setBusy(true);
+    setBusyAction(useShared ? "connect-shared" : "connect-custom");
     setErrorMsg(null);
     try {
       await invoke("connect_google_drive", {
@@ -120,12 +128,12 @@ export function OnboardingView({
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleImportExisting = async (remoteName: string) => {
-    setBusy(true);
+    setBusyAction(`import:${remoteName}`);
     setErrorMsg(null);
     try {
       await invoke("import_existing_rclone_remote", { remoteName });
@@ -134,7 +142,7 @@ export function OnboardingView({
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -180,12 +188,17 @@ export function OnboardingView({
             <div className="mt-3 flex flex-wrap gap-2">
               {existingRemotes.map((rem) => (
                 <button
+                  type="button"
                   key={rem.name}
                   disabled={busy}
                   onClick={() => handleImportExisting(rem.name)}
                   className="icloud-btn-primary text-xs py-1.5"
                 >
-                  {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+                  {busyAction === `import:${rem.name}` ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Zap className="w-3.5 h-3.5" />
+                  )}
                   Importar [{rem.name}]{" "}
                   {rem.has_custom_oauth ? "(API Propia)" : "(Clave compartida)"}
                 </button>
@@ -221,8 +234,8 @@ export function OnboardingView({
           {/* 3 pasos compactos */}
           <div className="space-y-3">
             {/* Paso 1 */}
-            <div className="rounded-xl bg-black/[0.03] dark:bg-white/[0.04] p-3.5 flex items-center justify-between gap-3">
-              <div className="flex items-start gap-3">
+            <div className="rounded-xl bg-black/[0.03] dark:bg-white/[0.04] p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-3 min-w-0 flex-1">
                 <span className="w-6 h-6 rounded-full bg-[#007AFF]/15 text-[#007AFF] text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5">
                   1
                 </span>
@@ -236,6 +249,7 @@ export function OnboardingView({
               <div className="flex items-center gap-2 shrink-0">
                 {gcloud.authenticated_account && (
                   <button
+                    type="button"
                     disabled={gcloudBusy}
                     onClick={handleGcloudSetup}
                     className="icloud-btn-secondary text-xs py-1.5"
@@ -250,8 +264,9 @@ export function OnboardingView({
                   </button>
                 )}
                 <button
+                  type="button"
                   onClick={() =>
-                    openUrl(
+                    safeOpenUrl(
                       "https://console.cloud.google.com/flows/enableapi?apiid=drive.googleapis.com"
                     )
                   }
@@ -286,14 +301,16 @@ export function OnboardingView({
               </div>
               <div className="flex flex-wrap gap-2 pl-9">
                 <button
-                  onClick={() => openUrl(authOverviewUrl)}
+                  type="button"
+                  onClick={() => safeOpenUrl(authOverviewUrl)}
                   className="icloud-btn-secondary text-xs py-1.5"
                 >
                   Abrir Google Auth Platform
                   <ExternalLink className="w-3 h-3" />
                 </button>
                 <button
-                  onClick={() => openUrl(createClientUrl)}
+                  type="button"
+                  onClick={() => safeOpenUrl(createClientUrl)}
                   className="icloud-btn-secondary text-xs py-1.5"
                 >
                   Crear cliente Desktop
@@ -304,8 +321,8 @@ export function OnboardingView({
 
             {/* Paso 3 */}
             <div className="rounded-xl bg-black/[0.03] dark:bg-white/[0.04] p-3.5 space-y-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-start gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0 flex-1">
                   <span className="w-6 h-6 rounded-full bg-[#007AFF]/15 text-[#007AFF] text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5">
                     3
                   </span>
@@ -319,6 +336,7 @@ export function OnboardingView({
                   </div>
                 </div>
                 <button
+                  type="button"
                   onClick={handlePickJson}
                   className="icloud-btn-secondary text-xs py-1.5 shrink-0"
                 >
@@ -354,7 +372,7 @@ export function OnboardingView({
               </div>
 
               {sourceJsonPath && (
-                <div className="pl-9 flex items-center justify-between gap-2 text-xs text-emerald-700 dark:text-emerald-300">
+                <div className="pl-9 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-700 dark:text-emerald-300">
                   <span className="flex items-center gap-1.5 truncate">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                     Cargado desde: {sourceJsonPath.split("/").pop()}
@@ -374,7 +392,7 @@ export function OnboardingView({
           </div>
 
           {errorMsg && (
-            <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
+            <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 select-text break-words">
               {errorMsg}
             </div>
           )}
@@ -382,19 +400,23 @@ export function OnboardingView({
           {/* Botones de acción */}
           <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-1">
             <button
+              type="button"
               disabled={busy}
               onClick={() => handleConnect(true)}
-              className="text-xs text-black/55 dark:text-white/55 hover:text-black dark:hover:text-white underline underline-offset-2 cursor-pointer"
+              className="text-xs text-black/55 dark:text-white/55 hover:text-black dark:hover:text-white underline underline-offset-2 cursor-pointer disabled:opacity-50"
             >
-              Inicio rápido con clave compartida (velocidad limitada)
+              {busyAction === "connect-shared"
+                ? "Autorizando clave compartida…"
+                : "Inicio rápido con clave compartida (velocidad limitada)"}
             </button>
 
             <button
+              type="button"
               disabled={busy || !clientId.trim() || !clientSecret.trim()}
               onClick={() => handleConnect(false)}
               className="icloud-btn-primary w-full sm:w-auto px-5 py-2.5"
             >
-              {busy ? (
+              {busyAction === "connect-custom" ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
                   Autorizando en el navegador…

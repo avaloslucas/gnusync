@@ -15,8 +15,6 @@ pub enum ErrorCode {
     BisyncNeedsResync,
     BisyncLockStale,
     ConfigDecryptFailed,
-    SafetyBlock,
-    InotifyLimitReached,
     Unknown,
 }
 

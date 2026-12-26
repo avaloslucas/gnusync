@@ -2,9 +2,9 @@ use crate::config::{AppPaths, SyncPair};
 use crate::rclone::auth::OAuthTokenCoordinator;
 use crate::rclone::RcloneError;
 use crate::system::secrets::SecretManager;
+use crate::system::shared_http_client;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 use tracing::{debug, warn};
 
 /// Caché jerárquica ligera `folder_id -> (name, parent_id)` para resolver
@@ -45,22 +45,48 @@ impl DriveFolderHierarchyCache {
         }
     }
 
+    /// Reconstruye `path_to_id` conservando únicamente las rutas necesarias para `pairs`
+    /// (evita almacenar hasta 15.000 paths completos en RAM).
+    pub fn rebuild_path_index_for_pairs(&mut self, pairs: &[SyncPair]) {
+        self.path_to_id.clear();
+        let wanted: HashSet<&str> = pairs
+            .iter()
+            .filter(|p| p.enabled && !p.remote_path.starts_with("local://"))
+            .map(|p| p.remote_path.trim_matches('/'))
+            .filter(|r| !r.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = self.folders.keys().cloned().collect();
+        for id in ids {
+            if let Some(full_path) = self.resolve_path_for_folder(&id) {
+                if wanted.contains(full_path.as_str()) {
+                    self.path_to_id.insert(full_path, id);
+                    if self.path_to_id.len() == wanted.len() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn resolve_path_for_folder(&self, folder_id: &str) -> Option<String> {
-        let mut parts = Vec::new();
-        let mut cur = folder_id.to_string();
+        let mut parts: Vec<&str> = Vec::new();
+        let mut cur: &str = folder_id;
         let mut guard = 0usize;
 
         while guard < 64 {
             guard += 1;
-            if self.root_id.as_deref() == Some(cur.as_str()) {
+            if self.root_id.as_deref() == Some(cur) {
                 break;
             }
-            let Some((name, parent)) = self.folders.get(&cur) else {
+            let Some((name, parent)) = self.folders.get(cur) else {
                 break;
             };
-            parts.push(name.clone());
-            match parent {
-                Some(p) => cur = p.clone(),
+            parts.push(name.as_str());
+            match parent.as_deref() {
+                Some(p) => cur = p,
                 None => break,
             }
         }
@@ -72,22 +98,33 @@ impl DriveFolderHierarchyCache {
         Some(parts.join("/"))
     }
 
-    /// Determina qué `SyncPair`s resultan afectados por una lista de padres directos de un cambio.
-    /// Escala toda la cadena de ancestros para cubrir subcarpetas anidadas a cualquier profundidad.
-    pub fn match_pairs_for_parents(&self, direct_parents: &[String], pairs: &[SyncPair]) -> HashSet<String> {
+    /// Determina qué `SyncPair`s resultan afectados por un cambio en Drive.
+    /// Incluye `changed_id` (para renombres/borrados de la propia carpeta vinculada),
+    /// `direct_parents` actuales y `previous_parent` (si una subcarpeta se movió fuera del par).
+    pub fn match_pairs_for_change(
+        &self,
+        changed_id: Option<&str>,
+        direct_parents: &[String],
+        previous_parent: Option<&str>,
+        pairs: &[SyncPair],
+    ) -> HashSet<String> {
         let mut affected = HashSet::new();
 
-        // Recolectar todos los folder_id ancestros
-        let mut ancestor_ids = HashSet::new();
-        for p in direct_parents {
-            let mut cur = Some(p.clone());
+        // Recolectar todos los folder_id ancestros (del propio ítem, padres nuevos y padre previo)
+        let mut ancestor_ids: HashSet<&str> = HashSet::new();
+        let seeds = changed_id
+            .into_iter()
+            .chain(direct_parents.iter().map(|s| s.as_str()))
+            .chain(previous_parent);
+        for start in seeds {
+            let mut cur = Some(start);
             let mut depth = 0usize;
             while let Some(id) = cur {
-                if depth > 64 || !ancestor_ids.insert(id.clone()) {
+                if depth > 64 || !ancestor_ids.insert(id) {
                     break;
                 }
                 depth += 1;
-                cur = self.folders.get(&id).and_then(|(_, parent)| parent.clone());
+                cur = self.folders.get(id).and_then(|(_, parent)| parent.as_deref());
             }
         }
 
@@ -102,7 +139,7 @@ impl DriveFolderHierarchyCache {
                 continue;
             }
             if let Some(target_folder_id) = self.path_to_id.get(clean_remote) {
-                if ancestor_ids.contains(target_folder_id) {
+                if ancestor_ids.contains(target_folder_id.as_str()) {
                     affected.insert(pair.id.clone());
                 }
             } else {
@@ -112,6 +149,10 @@ impl DriveFolderHierarchyCache {
         }
 
         affected
+    }
+
+    pub fn parent_of(&self, folder_id: &str) -> Option<String> {
+        self.folders.get(folder_id).and_then(|(_, p)| p.clone())
     }
 }
 
@@ -133,8 +174,6 @@ struct ChangesListResp {
 
 #[derive(Debug, Deserialize)]
 struct DriveChangeItem {
-    #[serde(rename = "fileId")]
-    _file_id: Option<String>,
     #[serde(default)]
     removed: bool,
     file: Option<DriveFileMeta>,
@@ -178,24 +217,19 @@ impl std::fmt::Display for PollError {
 /// Poller ultraligero de cambios remotos vía Google Drive `changes.list`.
 /// Solo dispara sincronizaciones cuando Drive reporta cambios reales.
 pub struct DriveChangesPoller {
-    client: reqwest::Client,
     page_token: Option<String>,
     cache: DriveFolderHierarchyCache,
     cache_initialized: bool,
+    cached_pairs_signature: Vec<String>,
 }
 
 impl DriveChangesPoller {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client,
             page_token: None,
             cache: DriveFolderHierarchyCache::new(),
             cache_initialized: false,
+            cached_pairs_signature: Vec::new(),
         }
     }
 
@@ -204,6 +238,7 @@ impl DriveChangesPoller {
         self.page_token = None;
         self.cache = DriveFolderHierarchyCache::new();
         self.cache_initialized = false;
+        self.cached_pairs_signature.clear();
     }
 
     /// Consulta Google Drive Changes API y devuelve el conjunto de `pair_id`s con cambios remotos.
@@ -224,12 +259,26 @@ impl DriveChangesPoller {
                 other => PollError::Transient(other.to_string()),
             })?;
 
-        if !self.cache_initialized {
-            if let Err(e) = self.refresh_folder_cache(&token).await {
+        let needs_folder_hierarchy = pairs
+            .iter()
+            .any(|p| p.enabled && !p.remote_path.starts_with("local://") && !p.remote_path.trim_matches('/').is_empty());
+
+        let current_sig: Vec<String> = pairs
+            .iter()
+            .filter(|p| p.enabled && !p.remote_path.starts_with("local://"))
+            .map(|p| p.remote_path.trim_matches('/').to_string())
+            .collect();
+
+        if needs_folder_hierarchy && !self.cache_initialized {
+            if let Err(e) = self.refresh_folder_cache(&token, pairs).await {
                 debug!("No se pudo poblar caché inicial de carpetas Drive: {e}");
             } else {
                 self.cache_initialized = true;
+                self.cached_pairs_signature = current_sig;
             }
+        } else if self.cache_initialized && current_sig != self.cached_pairs_signature {
+            self.cache.rebuild_path_index_for_pairs(pairs);
+            self.cached_pairs_signature = current_sig;
         }
 
         if self.page_token.is_none() {
@@ -266,8 +315,7 @@ impl DriveChangesPoller {
         let mut retried_401 = false;
 
         loop {
-            let resp = self
-                .client
+            let resp = shared_http_client()
                 .get("https://www.googleapis.com/drive/v3/changes")
                 .query(&[
                     ("pageToken", current_token.as_str()),
@@ -276,7 +324,7 @@ impl DriveChangesPoller {
                     ("supportsAllDrives", "false"),
                     (
                         "fields",
-                        "newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,parents,mimeType,trashed))",
+                        "newStartPageToken,nextPageToken,changes(removed,file(id,name,parents,mimeType,trashed))",
                     ),
                 ])
                 .bearer_auth(&token)
@@ -322,7 +370,13 @@ impl DriveChangesPoller {
                 }
 
                 if let Some(file) = ch.file {
-                    let matched = self.cache.match_pairs_for_parents(&file.parents, pairs);
+                    let prev_parent = self.cache.parent_of(&file.id);
+                    let matched = self.cache.match_pairs_for_change(
+                        Some(&file.id),
+                        &file.parents,
+                        prev_parent.as_deref(),
+                        pairs,
+                    );
                     affected_pairs.extend(matched);
 
                     if file.mime_type.as_deref() == Some("application/vnd.google-apps.folder") {
@@ -351,15 +405,14 @@ impl DriveChangesPoller {
         }
 
         if any_folder_changed {
-            self.cache.rebuild_path_index();
+            self.cache.rebuild_path_index_for_pairs(pairs);
         }
 
         Ok(affected_pairs)
     }
 
     async fn fetch_start_page_token(&self, token: &str) -> Result<String, String> {
-        let resp = self
-            .client
+        let resp = shared_http_client()
             .get("https://www.googleapis.com/drive/v3/changes/startPageToken")
             .bearer_auth(token)
             .send()
@@ -373,10 +426,10 @@ impl DriveChangesPoller {
         Ok(body.start_page_token)
     }
 
-    async fn refresh_folder_cache(&mut self, token: &str) -> Result<(), String> {
+    async fn refresh_folder_cache(&mut self, token: &str, pairs: &[SyncPair]) -> Result<(), String> {
+        let client = shared_http_client();
         // Obtener ID real de 'root'
-        if let Ok(resp) = self
-            .client
+        if let Ok(resp) = client
             .get("https://www.googleapis.com/drive/v3/files/root?fields=id")
             .bearer_auth(token)
             .send()
@@ -404,8 +457,7 @@ impl DriveChangesPoller {
             if let Some(pt) = page_token.as_deref() {
                 query_params.push(("pageToken", pt));
             }
-            let resp = self
-                .client
+            let resp = client
                 .get("https://www.googleapis.com/drive/v3/files")
                 .query(&query_params)
                 .bearer_auth(token)
@@ -432,7 +484,7 @@ impl DriveChangesPoller {
             }
         }
 
-        self.cache.rebuild_path_index();
+        self.cache.rebuild_path_index_for_pairs(pairs);
         Ok(())
     }
 }
@@ -470,8 +522,29 @@ mod tests {
         );
 
         // Un archivo modificado dentro de Documentos/Proyectos/2026 (f_deep) debe matchear SOLO a p1
-        let matched = cache.match_pairs_for_parents(&["f_deep".into()], &[p1.clone(), p2.clone()]);
+        let matched =
+            cache.match_pairs_for_change(None, &["f_deep".into()], None, &[p1.clone(), p2.clone()]);
         assert!(matched.contains(&p1.id));
         assert!(!matched.contains(&p2.id));
+
+        // Renombrar/enviar a papelera la propia carpeta vinculada (f_proj) también debe matchear p1
+        let matched_self = cache.match_pairs_for_change(
+            Some("f_proj"),
+            &["f_docs".into()],
+            Some("f_docs"),
+            &[p1.clone(), p2.clone()],
+        );
+        assert!(matched_self.contains(&p1.id));
+        assert!(!matched_self.contains(&p2.id));
+
+        // Mover una subcarpeta (f_deep) FUERA de Proyectos hacia Musica debe matchear AMBOS pares
+        let matched_move = cache.match_pairs_for_change(
+            Some("f_deep"),
+            &["f_other".into()],
+            Some("f_proj"),
+            &[p1.clone(), p2.clone()],
+        );
+        assert!(matched_move.contains(&p1.id));
+        assert!(matched_move.contains(&p2.id));
     }
 }

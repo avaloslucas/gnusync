@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
@@ -9,7 +9,7 @@ import {
   Shield,
   X,
 } from "lucide-react";
-import type { SyncMode, SyncPair } from "../types/gnusync";
+import { SYNC_MODE_OPTIONS, type SyncMode, type SyncPair } from "../types/gnusync";
 
 interface EditFolderModalProps {
   pair: SyncPair;
@@ -31,7 +31,7 @@ export function EditFolderModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSave = async () => {
+  const handleSave = useCallback(async () => {
     setSaving(true);
     setError(null);
     const trimmedName = name.trim() || pair.name;
@@ -55,19 +55,22 @@ export function EditFolderModal({
     } finally {
       setSaving(false);
     }
-  };
+  }, [excludesText, mode, name, onClose, onSaved, pair.id, pair.name, protectDeletes, showToast]);
+
+  const handleSaveRef = useRef(handleSave);
+  handleSaveRef.current = handleSave;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !saving) onClose();
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && !saving) {
         e.preventDefault();
-        handleSave();
+        handleSaveRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, [onClose, saving]);
 
   return (
     <div
@@ -108,53 +111,34 @@ export function EditFolderModal({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          {(
-            [
-              [
-                "bidirectional",
-                "Bidireccional (Estilo iCloud)",
-                "Cambios en PC y Drive se reflejan en ambos lados.",
-                ArrowLeftRight,
-              ],
-              [
-                "upload_mirror",
-                "Local → Drive (Espejo)",
-                "Drive replica exactamente tu carpeta local.",
-                ArrowRight,
-              ],
-              [
-                "upload_backup",
-                "Local → Drive (Solo respaldo)",
-                "Sube nuevos y editados; nunca borra en Drive.",
-                ArrowRight,
-              ],
-              [
-                "download_mirror",
-                "Drive → Local (Espejo)",
-                "Mantiene tu PC como copia exacta de Google Drive.",
-                ArrowLeft,
-              ],
-            ] as [SyncMode, string, string, typeof ArrowRight][]
-          ).map(([m, title, desc, Icon]) => (
-            <button
-              key={m}
-              type="button"
-              onClick={() => setMode(m)}
-              className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                mode === m
-                  ? "border-[#007AFF] bg-[#007AFF]/[0.08]"
-                  : "border-black/10 dark:border-white/10 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
-              }`}
-            >
-              <div className="flex items-center gap-2 text-xs font-semibold">
-                <Icon className="w-3.5 h-3.5 text-[#007AFF]" />
-                {title}
-              </div>
-              <p className="text-[0.6875rem] text-black/55 dark:text-white/55 mt-1 leading-snug">
-                {desc}
-              </p>
-            </button>
-          ))}
+          {SYNC_MODE_OPTIONS.map(({ mode: m, title, desc }) => {
+            const Icon =
+              m === "bidirectional"
+                ? ArrowLeftRight
+                : m === "download_mirror"
+                ? ArrowLeft
+                : ArrowRight;
+            return (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setMode(m)}
+                className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                  mode === m
+                    ? "border-[#007AFF] bg-[#007AFF]/[0.08]"
+                    : "border-black/10 dark:border-white/10 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                }`}
+              >
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <Icon className="w-3.5 h-3.5 text-[#007AFF]" />
+                  {title}
+                </div>
+                <p className="text-[0.6875rem] text-black/55 dark:text-white/55 mt-1 leading-snug">
+                  {desc}
+                </p>
+              </button>
+            );
+          })}
         </div>
 
         <label className="flex items-start gap-2.5 p-3 rounded-xl bg-emerald-500/[0.06] border border-emerald-500/20 cursor-pointer">
@@ -198,7 +182,12 @@ export function EditFolderModal({
         )}
 
         <div className="flex justify-end gap-2 pt-1">
-          <button type="button" onClick={onClose} className="icloud-btn-secondary">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={onClose}
+            className="icloud-btn-secondary"
+          >
             Cancelar
           </button>
           <button

@@ -35,6 +35,10 @@ use crate::system::instance::{
     uninstall_via_appimage_setup, AppImageIntegrationStatus, InstanceLock, UninstallDataPathInfo,
 };
 use crate::system::secrets::{SecretBackendInfo, SecretManager};
+use crate::system::updater::{
+    check_for_updates as run_check_for_updates, download_and_install_update,
+    spawn_restarted_appimage, UpdateInfo,
+};
 use chrono::Utc;
 use serde::Serialize;
 use std::path::Path;
@@ -50,10 +54,13 @@ pub struct AppState {
     pub instance_lock: Mutex<Option<InstanceLock>>,
     pub downloads_watcher: Mutex<Option<DownloadsOAuthWatcher>>,
     pub tray_supported: Arc<AtomicBool>,
+    pub snapshot_dirty: Arc<AtomicBool>,
+    pub last_update_info: Mutex<Option<(std::time::Instant, UpdateInfo)>>,
 }
 
 struct TauriUiSink {
     app: AppHandle,
+    snapshot_dirty: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Serialize)]
@@ -64,8 +71,17 @@ struct LiveStatsPayload {
 
 impl UiEventSink for TauriUiSink {
     fn emit_snapshot(&self, snapshot: &GlobalSyncSnapshot) {
-        let _ = self.app.emit("gnusync:state", snapshot);
         tray::update_tray_from_snapshot(&self.app, snapshot);
+        // No despertar WebKitGTK/React si la ventana está oculta en el tray;
+        // marcar sucio para sincronizar 1 vez al volver a mostrarla/enfocarla.
+        if let Some(win) = self.app.get_webview_window("main") {
+            if !win.is_visible().unwrap_or(false) {
+                self.snapshot_dirty.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.snapshot_dirty.store(false, Ordering::Relaxed);
+        let _ = self.app.emit("gnusync:state", snapshot);
     }
 
     fn emit_stats(&self, pair_id: &str, stats: &SyncStats) {
@@ -349,6 +365,22 @@ async fn import_existing_rclone_remote(
     state: State<'_, AppState>,
     remote_name: String,
 ) -> Result<AccountConfig, String> {
+    let was_keyring_backed = state
+        .coordinator
+        .config
+        .read()
+        .await
+        .account
+        .as_ref()
+        .map(|a| a.keyring_backed)
+        .unwrap_or(false);
+    if was_keyring_backed && !state.coordinator.secrets.try_reload_from_keyring() {
+        return Err(
+            "GNOME Keyring está bloqueado o no disponible. Desbloqueá tu llavero de sesión antes de importar para mantener rclone.conf cifrado."
+                .into(),
+        );
+    }
+
     let (cid, csec, token) = extract_existing_rclone_remote(&remote_name)?;
     let using_custom = cid.is_some() && csec.is_some();
 
@@ -440,6 +472,7 @@ async fn browse_remote_dirs(
     list_remote_dirs(
         &state.coordinator.paths,
         &state.coordinator.secrets,
+        &state.coordinator.token_coord,
         &parent_path,
     )
     .await
@@ -1016,6 +1049,73 @@ async fn uninstall_appimage_with_setup(
     Ok(status)
 }
 
+#[tauri::command]
+async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateInfo, String> {
+    let autostart = state.coordinator.config.read().await.settings.autostart;
+    let info = run_check_for_updates(autostart)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = state.last_update_info.lock() {
+        *guard = Some((std::time::Instant::now(), info.clone()));
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+async fn download_and_apply_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let autostart = state.coordinator.config.read().await.settings.autostart;
+    let cached_info = state
+        .last_update_info
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .filter(|(ts, _)| ts.elapsed() < std::time::Duration::from_secs(900))
+                .map(|(_, info)| info.clone())
+        });
+    let app_for_progress = app.clone();
+
+    let launch_target = download_and_install_update(
+        &state.coordinator.paths,
+        autostart,
+        cached_info,
+        move |progress| {
+            let _ = app_for_progress.emit("gnusync:update-progress", &progress);
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if !launch_target.is_file() {
+        return Err(format!(
+            "No se encontró el ejecutable actualizado en {}",
+            launch_target.display()
+        ));
+    }
+
+    // Detener limpiamente rclone y watchers antes de relanzar la nueva versión
+    state.coordinator.shutdown().await;
+
+    // Liberar flock exclusivo para que la nueva instancia arranque sin colisión
+    if let Ok(mut guard) = state.instance_lock.lock() {
+        *guard = None;
+    }
+
+    spawn_restarted_appimage(&launch_target).map_err(|e| e.to_string())?;
+
+    // Dar un instante a la UI para pintar el estado "Reiniciando…" y salir limpiamente
+    let app_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        app_exit.exit(0);
+    });
+
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -1025,58 +1125,7 @@ pub fn run() {
         )
         .init();
 
-    let paths = AppPaths::resolve().expect("No se pudieron inicializar directorios XDG de GNUSync");
-    // Garantizar ícono y entrada .desktop ANTES de inicializar GTK / mapear la ventana en Wayland
-    ensure_runtime_desktop_icon();
-    let (cfg, config_recovery_warning) = load_config_with_recovery(&paths);
-    if let Some(ref w) = config_recovery_warning {
-        warn!("{w}");
-    }
-    repair_autostart_if_needed(cfg.settings.autostart);
-
-    let db = Arc::new(HistoryDb::open(&paths.history_db_path()).expect("Error abriendo SQLite"));
-    if let Some(ref w) = config_recovery_warning {
-        let _ = db.record_activity("system", "Sistema", "error", "config.json", 0, "error", Some(w));
-    }
-    let secrets = Arc::new(SecretManager::initialize());
-    let token_coord = Arc::new(OAuthTokenCoordinator::new());
-
     let start_minimized = std::env::args().any(|a| a == "--minimized");
-
-    // Al iniciar sesión con autostart (--minimized), GNOME/Plasma puede tardar unos segundos
-    // en registrar StatusNotifierWatcher en D-Bus. Esperamos brevemente para garantizar el ícono en el tray.
-    let initial_tray_supported = tauri::async_runtime::block_on(async {
-        if has_status_notifier_watcher().await {
-            return true;
-        }
-        if start_minimized {
-            for _ in 0..12 {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if has_status_notifier_watcher().await {
-                    return true;
-                }
-            }
-        }
-        false
-    });
-    let tray_supported = Arc::new(AtomicBool::new(initial_tray_supported));
-    info!(
-        "Soporte D-Bus StatusNotifierWatcher (System Tray): {initial_tray_supported} (start_minimized={start_minimized})"
-    );
-
-    let (coordinator, watch_rx) = SyncCoordinator::new(
-        paths.clone(),
-        cfg,
-        db,
-        secrets,
-        token_coord,
-        initial_tray_supported,
-    );
-
-    let (dbus_tx, dbus_rx) = mpsc::unbounded_channel();
-    let coord_for_setup = coordinator.clone();
-    let tray_flag_setup = tray_supported.clone();
-    let paths_for_setup = paths;
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -1089,29 +1138,91 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState {
-            coordinator: coordinator.clone(),
-            instance_lock: Mutex::new(None),
-            downloads_watcher: Mutex::new(None),
-            tray_supported: tray_supported.clone(),
-        })
         .setup(move |app| {
-            // Adquirir flock exclusivo DESPUÉS de tauri-plugin-single-instance para que
-            // una segunda apertura primero enfoque la ventana activa antes de salir.
-            match InstanceLock::acquire(&paths_for_setup) {
-                Ok(lock) => {
-                    if let Ok(mut guard) = app.state::<AppState>().instance_lock.lock() {
-                        *guard = Some(lock);
-                    }
-                }
+            let paths = AppPaths::resolve()
+                .expect("No se pudieron inicializar directorios XDG de GNUSync");
+
+            // Adquirir flock exclusivo DESPUÉS de `tauri-plugin-single-instance` y ANTES de
+            // abrir SQLite, GNOME Keyring o tocar `.desktop` (segunda apertura sale en <20ms).
+            let instance_lock = match InstanceLock::acquire(&paths) {
+                Ok(lock) => lock,
                 Err(e) => {
                     warn!("Bloqueo flock activo, cerrando instancia duplicada: {e}");
                     std::process::exit(0);
                 }
-            }
+            };
 
+            // Garantizar ícono y entrada .desktop ANTES de crear/mapear la ventana en Wayland
+            ensure_runtime_desktop_icon();
+            let (cfg, config_recovery_warning) = load_config_with_recovery(&paths);
+            if let Some(ref w) = config_recovery_warning {
+                warn!("{w}");
+            }
+            repair_autostart_if_needed(cfg.settings.autostart);
+
+            let db = Arc::new(
+                HistoryDb::open(&paths.history_db_path()).expect("Error abriendo SQLite"),
+            );
+            if let Some(ref w) = config_recovery_warning {
+                let _ = db.record_activity(
+                    "system",
+                    "Sistema",
+                    "error",
+                    "config.json",
+                    0,
+                    "error",
+                    Some(w),
+                );
+            }
+            let secrets = Arc::new(SecretManager::initialize());
+            let token_coord = Arc::new(OAuthTokenCoordinator::new());
+
+            // Al iniciar sesión con autostart (--minimized), GNOME/Plasma puede tardar unos segundos
+            // en registrar StatusNotifierWatcher en D-Bus.
+            let initial_tray_supported = tauri::async_runtime::block_on(async {
+                if has_status_notifier_watcher().await {
+                    return true;
+                }
+                if start_minimized {
+                    for _ in 0..12 {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        if has_status_notifier_watcher().await {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            let tray_supported = Arc::new(AtomicBool::new(initial_tray_supported));
+            let snapshot_dirty = Arc::new(AtomicBool::new(false));
+            info!(
+                "Soporte D-Bus StatusNotifierWatcher (System Tray): {initial_tray_supported} (start_minimized={start_minimized})"
+            );
+
+            let (coordinator, watch_rx) = SyncCoordinator::new(
+                paths,
+                cfg,
+                db,
+                secrets,
+                token_coord,
+                initial_tray_supported,
+            );
+
+            app.manage(AppState {
+                coordinator: coordinator.clone(),
+                instance_lock: Mutex::new(Some(instance_lock)),
+                downloads_watcher: Mutex::new(None),
+                tray_supported: tray_supported.clone(),
+                snapshot_dirty: snapshot_dirty.clone(),
+                last_update_info: Mutex::new(None),
+            });
+
+            let (dbus_tx, dbus_rx) = mpsc::unbounded_channel();
             let handle = app.handle().clone();
-            let sink: Arc<dyn UiEventSink> = Arc::new(TauriUiSink { app: handle.clone() });
+            let sink: Arc<dyn UiEventSink> = Arc::new(TauriUiSink {
+                app: handle.clone(),
+                snapshot_dirty,
+            });
 
             // En GTK3 sobre Wayland, `xdg_toplevel.set_app_id` usa `g_get_prgname()` (que `gtk::init()`
             // deja como "gnusync" en lugar de "org.gnusync.app"). Fijarlo aquí —ANTES de crear y mostrar
@@ -1150,7 +1261,7 @@ pub fn run() {
                 }
             }
 
-            let tray_registered = match tray::setup_tray(&handle, coord_for_setup.clone()) {
+            let tray_registered = match tray::setup_tray(&handle, coordinator.clone()) {
                 Ok(()) => true,
                 Err(e) => {
                     warn!("No se pudo registrar el ícono del System Tray al arranque: {e}");
@@ -1170,8 +1281,8 @@ pub fn run() {
             // Si el panel/tray tardó más en iniciar durante el login, reintentar registro hasta 30s
             if !initial_tray_supported || !tray_registered {
                 let handle_retry = handle.clone();
-                let coord_retry = coord_for_setup.clone();
-                let tray_flag_retry = tray_flag_setup.clone();
+                let coord_retry = coordinator.clone();
+                let tray_flag_retry = tray_supported.clone();
                 tauri::async_runtime::spawn(async move {
                     for _ in 0..10 {
                         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -1186,7 +1297,10 @@ pub fn run() {
                                 coord_retry.set_tray_supported(true).await;
                                 if start_minimized {
                                     if let Some(win) = handle_retry.get_webview_window("main") {
-                                        let _ = win.hide();
+                                        // No ocultar la ventana si el usuario ya está interactuando con ella
+                                        if !win.is_focused().unwrap_or(false) {
+                                            let _ = win.hide();
+                                        }
                                     }
                                 }
                                 info!("System Tray detectado y registrado tras inicio de sesión.");
@@ -1197,7 +1311,7 @@ pub fn run() {
                 });
             }
 
-            let coord_bg = coord_for_setup.clone();
+            let coord_bg = coordinator.clone();
             tauri::async_runtime::spawn(async move {
                 coord_bg.set_ui_sink(sink).await;
                 spawn_system_monitor(dbus_tx);
@@ -1207,8 +1321,8 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(move |window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(move |window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 let state = window.state::<AppState>();
                 if state.tray_supported.load(Ordering::Relaxed) {
                     // Ocultar en bandeja del sistema sin detener sincronización
@@ -1224,6 +1338,18 @@ pub fn run() {
                     );
                 }
             }
+            WindowEvent::Focused(true) => {
+                // Si se acumularon cambios de estado mientras la ventana estaba oculta en el tray,
+                // enviar 1 único snapshot fresco al volver a enfocarla.
+                let state = window.state::<AppState>();
+                if state.snapshot_dirty.swap(false, Ordering::Relaxed) {
+                    let coord = state.coordinator.clone();
+                    tauri::async_runtime::spawn(async move {
+                        coord.emit_snapshot().await;
+                    });
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap,
@@ -1268,6 +1394,8 @@ pub fn run() {
             install_appimage_with_setup,
             preview_uninstall_app_data,
             uninstall_appimage_with_setup,
+            check_for_updates,
+            download_and_apply_update,
         ])
         .run(tauri::generate_context!())
         .expect("Error ejecutando GNUSync");

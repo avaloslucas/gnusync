@@ -20,7 +20,6 @@ interface OAuthCredentialsModalProps {
   onClearDetectedJson: () => void;
   usingCustomOAuth?: boolean;
   clientIdPreview?: string | null;
-  canReconnectShared?: boolean;
   onClose: () => void;
   onSuccess: () => void;
   showToast: (kind: "info" | "success" | "warn" | "error", text: string) => void;
@@ -31,7 +30,6 @@ export function OAuthCredentialsModal({
   onClearDetectedJson,
   usingCustomOAuth = false,
   clientIdPreview = null,
-  canReconnectShared = false,
   onClose,
   onSuccess,
   showToast,
@@ -309,7 +307,7 @@ export function OAuthCredentialsModal({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
           <div>
-            {canReconnectShared && (
+            {!usingCustomOAuth && (
               <button
                 type="button"
                 disabled={busy}

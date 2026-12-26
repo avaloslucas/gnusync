@@ -58,25 +58,36 @@ echo "[build-appimage] 3/4 Descargando/verificando AppImage type2-runtime (libfu
 mkdir -p "$CACHE_DIR" "$OUT_DIR"
 RUNTIME_BIN="$CACHE_DIR/type2-runtime-x86_64"
 if [[ ! -s "$RUNTIME_BIN" ]]; then
-  curl -fL --retry 3 -o "$RUNTIME_BIN" \
+  TMP_RT="$(mktemp "$CACHE_DIR/runtime.XXXXXX")"
+  curl -fL --retry 3 -o "$TMP_RT" \
     "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
-  chmod +x "$RUNTIME_BIN"
+  if ! file "$TMP_RT" | grep -q "ELF 64-bit"; then
+    echo "[build-appimage] ERROR: type2-runtime descargado no es un binario ELF 64-bit válido." >&2
+    rm -f "$TMP_RT"
+    exit 1
+  fi
+  chmod +x "$TMP_RT"
+  mv "$TMP_RT" "$RUNTIME_BIN"
 fi
 
 if ! file "$RUNTIME_BIN" | grep -q "ELF 64-bit"; then
-  echo "[build-appimage] ERROR: type2-runtime descargado no es un binario ELF 64-bit válido." >&2
+  echo "[build-appimage] ERROR: type2-runtime en caché no es un binario ELF 64-bit válido." >&2
   rm -f "$RUNTIME_BIN"
   exit 1
 fi
 
 echo "[build-appimage] 4/4 Empaquetando ${APPIMAGE_OUT} con SquashFS + runtime libfuse3..."
 TMP_SQFS="$(mktemp "$CACHE_DIR/gnusync.XXXXXX.sqfs")"
-trap 'rm -f "$TMP_SQFS"' EXIT
+TMP_OUT="$(mktemp "$OUT_DIR/.gnusync.XXXXXX.AppImage")"
+trap 'rm -f "$TMP_SQFS" "$TMP_OUT"' EXIT
 
 mksquashfs "$APPDIR" "$TMP_SQFS" -root-owned -noappend -comp zstd -Xcompression-level 12 -b 1M -quiet
 
-cat "$RUNTIME_BIN" "$TMP_SQFS" > "$APPIMAGE_OUT"
-chmod 0755 "$APPIMAGE_OUT"
+cat "$RUNTIME_BIN" "$TMP_SQFS" > "$TMP_OUT"
+chmod 0755 "$TMP_OUT"
+mv "$TMP_OUT" "$APPIMAGE_OUT"
+
+(cd "$OUT_DIR" && sha256sum "$(basename "$APPIMAGE_OUT")" > "${APPIMAGE_OUT}.sha256")
 
 echo "[build-appimage] ✅ Generado correctamente: $APPIMAGE_OUT"
-ls -lh "$APPIMAGE_OUT"
+ls -lh "$APPIMAGE_OUT" "${APPIMAGE_OUT}.sha256"

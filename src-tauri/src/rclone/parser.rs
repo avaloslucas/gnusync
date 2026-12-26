@@ -33,8 +33,6 @@ pub enum FileOpKind {
     Copied,
     Deleted,
     Renamed,
-    Conflict,
-    Skipped,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,14 +60,10 @@ pub enum RcloneLogEvent {
         message: String,
     },
     DryRun(DryRunChange),
-    ConflictDetected {
-        original_path: String,
-        conflict_path: String,
-    },
+    ConflictDetected,
     AuthExpired(String),
     MaxDeleteExceeded(String),
     Error(String),
-    Info(String),
 }
 
 pub fn is_auth_expired_text(text: &str) -> bool {
@@ -78,11 +72,6 @@ pub fn is_auth_expired_text(text: &str) -> bool {
         || lower.contains("token has been expired or revoked")
         || lower.contains("couldn't fetch token")
         || lower.contains("oauth2: cannot fetch token")
-}
-
-pub fn is_all_files_changed_text(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    lower.contains("all files were changed")
 }
 
 pub fn is_max_delete_text(text: &str) -> bool {
@@ -248,16 +237,8 @@ pub fn parse_json_log_line(line: &str) -> Option<RcloneLogEvent> {
 
     // 4. Detección de conflictos en bisync
     if lower_msg.contains("conflict") && (lower_msg.contains("renaming") || !object.is_empty()) {
-        let orig = if !object.is_empty() {
-            object.to_string()
-        } else {
-            extract_path_from_bisync_msg(msg)
-        };
-        if !orig.is_empty() {
-            return Some(RcloneLogEvent::ConflictDetected {
-                original_path: orig.clone(),
-                conflict_path: orig,
-            });
+        if !object.is_empty() || !extract_path_from_bisync_msg(msg).is_empty() {
+            return Some(RcloneLogEvent::ConflictDetected);
         }
     }
 
@@ -299,10 +280,6 @@ pub fn parse_json_log_line(line: &str) -> Option<RcloneLogEvent> {
 
     if level == "error" || level == "critical" {
         return Some(RcloneLogEvent::Error(msg.to_string()));
-    }
-
-    if !msg.is_empty() {
-        return Some(RcloneLogEvent::Info(msg.to_string()));
     }
 
     None
@@ -389,7 +366,7 @@ mod tests {
             parse_json_log_line(all_changed),
             Some(RcloneLogEvent::Error(_))
         ));
-        assert!(is_all_files_changed_text("Safety abort: all files were changed"));
+        assert!(!is_max_delete_text("Safety abort: all files were changed"));
 
         let expired = r#"{"level":"error","msg":"oauth2: cannot fetch token: 400 Bad Request Response: {\"error\":\"invalid_grant\"}"}"#;
         assert!(matches!(

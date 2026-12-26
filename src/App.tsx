@@ -1,18 +1,50 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, Loader2, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, Download, Loader2, RefreshCw, Sparkles, X } from "lucide-react";
 import { useGNUSync, type ToastItem } from "./hooks/useSyncEvents";
 import { useUiScale } from "./hooks/useUiScale";
 import { Sidebar, type NavTab } from "./components/Sidebar";
-import { OnboardingView } from "./components/OnboardingView";
 import { FoldersView } from "./components/FoldersView";
-import { AddFolderModal } from "./components/AddFolderModal";
-import { OAuthCredentialsModal } from "./components/OAuthCredentialsModal";
-import { SafetyApprovalModal } from "./components/SafetyApprovalModal";
-import { ConflictResolverModal } from "./components/ConflictResolverModal";
-import { ActivityView } from "./components/ActivityView";
-import { SettingsView } from "./components/SettingsView";
-import type { PauseDurationOption } from "./types/gnusync";
+import type { PauseDurationOption, UpdateInfo } from "./types/gnusync";
+
+// Carga diferida de vistas secundarias y modales para mantener bajo el uso de RAM en WebKitGTK
+const OnboardingView = lazy(() =>
+  import("./components/OnboardingView").then((m) => ({ default: m.OnboardingView }))
+);
+const ActivityView = lazy(() =>
+  import("./components/ActivityView").then((m) => ({ default: m.ActivityView }))
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView }))
+);
+const AddFolderModal = lazy(() =>
+  import("./components/AddFolderModal").then((m) => ({ default: m.AddFolderModal }))
+);
+const OAuthCredentialsModal = lazy(() =>
+  import("./components/OAuthCredentialsModal").then((m) => ({
+    default: m.OAuthCredentialsModal,
+  }))
+);
+const SafetyApprovalModal = lazy(() =>
+  import("./components/SafetyApprovalModal").then((m) => ({ default: m.SafetyApprovalModal }))
+);
+const ConflictResolverModal = lazy(() =>
+  import("./components/ConflictResolverModal").then((m) => ({
+    default: m.ConflictResolverModal,
+  }))
+);
+const UpdateModal = lazy(() =>
+  import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal }))
+);
+
+function ViewFallback() {
+  return (
+    <div className="h-full flex items-center justify-center gap-2 text-xs text-black/55 dark:text-white/55">
+      <Loader2 className="w-4 h-4 animate-spin text-[#007AFF]" />
+      Cargando…
+    </div>
+  );
+}
 
 export default function App() {
   const {
@@ -36,6 +68,73 @@ export default function App() {
   const [showOAuthModal, setShowOAuthModal] = useState(false);
   const [showConflictsModal, setShowConflictsModal] = useState(false);
   const [activeApprovalPairId, setActiveApprovalPairId] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [autoStartUpdate, setAutoStartUpdate] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const settingsDirtyRef = useRef(false);
+
+  const handleSettingsDirtyChange = useCallback((dirty: boolean) => {
+    settingsDirtyRef.current = dirty;
+  }, []);
+
+  const handleSelectTab = useCallback((nextTab: NavTab) => {
+    setActiveTab((prev) => {
+      if (prev === nextTab) return prev;
+      if (
+        prev === "settings" &&
+        settingsDirtyRef.current &&
+        !window.confirm("Tenés cambios sin guardar en Ajustes. ¿Salir y descartar los cambios?")
+      ) {
+        return prev;
+      }
+      if (prev === "settings") {
+        settingsDirtyRef.current = false;
+      }
+      return nextTab;
+    });
+  }, []);
+
+  const checkForUpdates = useCallback(
+    async (silent = true) => {
+      setCheckingUpdates(true);
+      try {
+        const info = await invoke<UpdateInfo>("check_for_updates");
+        setUpdateInfo(info);
+        if (info.update_available) {
+          setUpdateBannerDismissed(false);
+          if (!silent) {
+            setAutoStartUpdate(false);
+            setShowUpdateModal(true);
+          }
+        } else if (!silent) {
+          showToast("success", `Ya tenés la última versión instalada (v${info.current_version}).`);
+        }
+      } catch (e) {
+        if (!silent) {
+          showToast("error", `No se pudo comprobar actualizaciones: ${String(e)}`);
+        }
+      } finally {
+        setCheckingUpdates(false);
+      }
+    },
+    [showToast]
+  );
+
+  // Chequeo automático en segundo plano al abrir la app (3 s) y cada 6 horas si sigue abierta en tray
+  useEffect(() => {
+    const initialTimer = window.setTimeout(() => {
+      checkForUpdates(true);
+    }, 3000);
+    const periodicTimer = window.setInterval(() => {
+      checkForUpdates(true);
+    }, 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(periodicTimer);
+    };
+  }, [checkForUpdates]);
 
   const {
     scale: uiScale,
@@ -46,23 +145,22 @@ export default function App() {
   } = useUiScale(bootstrap?.config.settings.ui_scale);
 
   const hasAccount = Boolean(bootstrap?.config.account);
-  const anyModalOpen =
-    showAddFolder || showOAuthModal || showConflictsModal || activeApprovalPairId !== null;
 
   // Atajos de teclado de escritorio: Ctrl+1/2/3 (pestañas) y Ctrl+N (agregar carpeta)
   useEffect(() => {
     if (!hasAccount) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || anyModalOpen) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (document.querySelector('[role="dialog"]')) return;
       if (e.key === "1") {
         e.preventDefault();
-        setActiveTab("folders");
+        handleSelectTab("folders");
       } else if (e.key === "2") {
         e.preventDefault();
-        setActiveTab("activity");
+        handleSelectTab("activity");
       } else if (e.key === "3") {
         e.preventDefault();
-        setActiveTab("settings");
+        handleSelectTab("settings");
       } else if (e.key.toLowerCase() === "n") {
         e.preventDefault();
         setShowAddFolder(true);
@@ -70,88 +168,30 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasAccount, anyModalOpen]);
+  }, [hasAccount, handleSelectTab]);
 
-  if (loading) {
-    return (
-      <>
-        <div className="h-screen flex items-center justify-center gap-2.5 text-sm text-black/60 dark:text-white/60">
-          <Loader2 className="w-5 h-5 animate-spin text-[#007AFF]" />
-          Iniciando GNUSync…
-        </div>
-        <ScaleHud visible={scaleHudVisible} scale={uiScale} />
-      </>
-    );
-  }
+  const snapshot = bootstrap?.snapshot;
+  const config = bootstrap?.config;
+  const isPaused = Boolean(snapshot?.global_paused || snapshot?.context_paused_reason);
+  const activePairsCount = config
+    ? config.pairs.filter((p) => p.enabled && !p.paused).length
+    : 0;
 
-  if (!bootstrap) {
-    return (
-      <>
-        <div className="h-screen flex items-center justify-center p-6">
-          <div className="icloud-card max-w-md w-full p-6 text-center space-y-4">
-            <div className="w-12 h-12 mx-auto rounded-2xl bg-red-500/12 text-red-600 dark:text-red-300 flex items-center justify-center">
-              <AlertTriangle className="w-6 h-6" />
-            </div>
-            <div className="space-y-1.5">
-              <h2 className="text-base font-semibold">No se pudo iniciar GNUSync</h2>
-              <p className="text-xs text-black/65 dark:text-white/65 select-text break-words">
-                {bootstrapError ?? "Error desconocido al cargar el estado inicial."}
-              </p>
-            </div>
-            <button onClick={() => refreshBootstrap(true)} className="icloud-btn-primary">
-              <RefreshCw className="w-4 h-4" />
-              Reintentar
-            </button>
-          </div>
-        </div>
-        <ToastStack toasts={toasts} onDismiss={dismissToast} />
-        <ScaleHud visible={scaleHudVisible} scale={uiScale} />
-      </>
-    );
-  }
+  const handlePauseGlobal = useCallback(
+    async (duration: PauseDurationOption) => {
+      try {
+        await invoke("pause_all_sync", { duration });
+      } catch (e) {
+        showToast("error", `No se pudo pausar la sincronización: ${String(e)}`);
+      }
+    },
+    [showToast]
+  );
 
-  const { config, snapshot, secrets_info, integration, existing_rclone_remotes, gcloud } =
-    bootstrap;
-
-  // Derivado en vivo desde snapshot para reflejar actualizaciones anti-TOCTOU al instante
-  const activeApproval = activeApprovalPairId
-    ? snapshot.pair_states[activeApprovalPairId]?.pending_approval ?? null
-    : null;
-
-  // Pantalla de Onboarding si no hay cuenta Google Drive conectada
-  if (!config.account) {
-    return (
-      <>
-        <OnboardingView
-          existingRemotes={existing_rclone_remotes}
-          gcloud={gcloud}
-          secretsInfo={secrets_info}
-          detectedJson={detectedOAuthJson}
-          onClearDetectedJson={clearDetectedOAuthJson}
-          onConnected={() => refreshBootstrap(true)}
-          showToast={showToast}
-        />
-        <ToastStack toasts={toasts} onDismiss={dismissToast} />
-        <ScaleHud visible={scaleHudVisible} scale={uiScale} />
-      </>
-    );
-  }
-
-  const isPaused = snapshot.global_paused || Boolean(snapshot.context_paused_reason);
-  const activePairsCount = config.pairs.filter((p) => p.enabled && !p.paused).length;
-
-  const handlePauseGlobal = async (duration: PauseDurationOption) => {
+  const hasContextPause = Boolean(snapshot?.context_paused_reason);
+  const handleResumeGlobal = useCallback(async () => {
     try {
-      await invoke("pause_all_sync", { duration });
-    } catch (e) {
-      showToast("error", `No se pudo pausar la sincronización: ${String(e)}`);
-    }
-  };
-
-  const handleResumeGlobal = async () => {
-    try {
-      // Si la pausa es contextual (red medida / batería baja), activar override explícito
-      if (snapshot.context_paused_reason) {
+      if (hasContextPause) {
         await invoke("override_context_pause_now");
         showToast("info", "Sincronización forzada activada para esta sesión.");
       } else {
@@ -160,9 +200,9 @@ export default function App() {
     } catch (e) {
       showToast("error", `No se pudo reanudar la sincronización: ${String(e)}`);
     }
-  };
+  }, [hasContextPause, showToast]);
 
-  const handleSyncAll = async () => {
+  const handleSyncAll = useCallback(async () => {
     if (isPaused) {
       showToast("warn", "La sincronización está en pausa. Reanudala primero para sincronizar.");
       return;
@@ -177,114 +217,291 @@ export default function App() {
     } catch (e) {
       showToast("error", `No se pudo iniciar la sincronización: ${String(e)}`);
     }
-  };
+  }, [isPaused, activePairsCount, showToast]);
 
-  const handleStatusClick = () => {
+  const handleOpenUpdate = useCallback(() => {
+    setAutoStartUpdate(false);
+    setShowUpdateModal(true);
+  }, []);
+
+  const handleOpenOAuthModal = useCallback(() => {
+    setShowOAuthModal(true);
+  }, []);
+
+  const handleStatusClick = useCallback(() => {
+    if (!snapshot) return;
     if (snapshot.auth_expired) {
       setShowOAuthModal(true);
+      return;
+    }
+    let hasErrorOrApproval = false;
+    for (const s of Object.values(snapshot.pair_states)) {
+      if (
+        s.status === "error" ||
+        s.status === "needs_resync" ||
+        s.status === "awaiting_approval"
+      ) {
+        hasErrorOrApproval = true;
+        break;
+      }
+    }
+    if (hasErrorOrApproval) {
+      handleSelectTab("folders");
     } else if (snapshot.unresolved_conflicts > 0) {
       setShowConflictsModal(true);
     } else {
-      setActiveTab("folders");
+      handleSelectTab("folders");
     }
-  };
+  }, [snapshot, handleSelectTab]);
+
+  if (loading) {
+    return (
+      <>
+        <div className="h-screen flex items-center justify-center gap-2.5 text-sm text-black/60 dark:text-white/60">
+          <Loader2 className="w-5 h-5 animate-spin text-[#007AFF]" />
+          Iniciando GNUSync…
+        </div>
+        <ScaleHud visible={scaleHudVisible} scale={uiScale} />
+      </>
+    );
+  }
+
+  if (!bootstrap || !config || !snapshot) {
+    return (
+      <>
+        <div className="h-screen flex items-center justify-center p-6">
+          <div className="icloud-card max-w-md w-full p-6 text-center space-y-4">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-red-500/12 text-red-600 dark:text-red-300 flex items-center justify-center">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-base font-semibold">No se pudo iniciar GNUSync</h2>
+              <p className="text-xs text-black/65 dark:text-white/65 select-text break-words">
+                {bootstrapError ?? "Error desconocido al cargar el estado inicial."}
+              </p>
+            </div>
+            <button type="button" onClick={() => refreshBootstrap(true)} className="icloud-btn-primary">
+              <RefreshCw className="w-4 h-4" />
+              Reintentar
+            </button>
+          </div>
+        </div>
+        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+        <ScaleHud visible={scaleHudVisible} scale={uiScale} />
+      </>
+    );
+  }
+
+  const { secrets_info, integration, existing_rclone_remotes, gcloud } = bootstrap;
+
+  // Derivado en vivo desde snapshot para reflejar actualizaciones anti-TOCTOU al instante
+  const activeApproval = activeApprovalPairId
+    ? snapshot.pair_states[activeApprovalPairId]?.pending_approval ?? null
+    : null;
+
+  // Pantalla de Onboarding si no hay cuenta Google Drive conectada
+  if (!config.account) {
+    return (
+      <>
+        <Suspense fallback={<ViewFallback />}>
+          <OnboardingView
+            existingRemotes={existing_rclone_remotes}
+            gcloud={gcloud}
+            secretsInfo={secrets_info}
+            detectedJson={detectedOAuthJson}
+            onClearDetectedJson={clearDetectedOAuthJson}
+            onConnected={() => refreshBootstrap(true)}
+            showToast={showToast}
+          />
+        </Suspense>
+        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+        <ScaleHud visible={scaleHudVisible} scale={uiScale} />
+      </>
+    );
+  }
+
+  const showTopUpdateBanner = Boolean(updateInfo?.update_available && !updateBannerDismissed);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden">
       <Sidebar
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={handleSelectTab}
         account={config.account}
         profile={profile}
         profileError={profileError}
         onRetryProfile={retryProfile}
         snapshot={snapshot}
         hasActivePairs={activePairsCount > 0}
+        updateAvailableVersion={
+          updateInfo?.update_available && updateBannerDismissed ? updateInfo.latest_version : null
+        }
+        onOpenUpdate={handleOpenUpdate}
         onPauseGlobal={handlePauseGlobal}
         onResumeGlobal={handleResumeGlobal}
         onSyncAll={handleSyncAll}
-        onOpenOAuthUpgrade={() => setShowOAuthModal(true)}
+        onOpenOAuthUpgrade={handleOpenOAuthModal}
         onStatusClick={handleStatusClick}
       />
 
-      <main className="flex-1 min-w-0 h-screen overflow-hidden">
-        {activeTab === "folders" && (
-          <FoldersView
-            pairs={config.pairs}
-            snapshot={snapshot}
-            onAddFolder={() => setShowAddFolder(true)}
-            onOpenSafetyApproval={(pairId) => setActiveApprovalPairId(pairId)}
-            onOpenConflicts={() => setShowConflictsModal(true)}
-            onOpenOAuthUpgrade={() => setShowOAuthModal(true)}
-            onRefresh={() => refreshBootstrap(false)}
-            showToast={showToast}
-          />
+      <main className="flex-1 min-w-0 h-screen flex flex-col overflow-hidden">
+        {showTopUpdateBanner && updateInfo && (
+          <div className="shrink-0 px-5 py-2.5 bg-[#007AFF]/12 border-b border-[#007AFF]/20 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <Sparkles className="w-4 h-4 text-[#007AFF] shrink-0" />
+              <span className="truncate">
+                Hay una nueva actualización disponible:{" "}
+                <strong className="font-semibold">GNUSync v{updateInfo.latest_version}</strong>{" "}
+                <span className="text-black/60 dark:text-white/60">
+                  (actual: v{updateInfo.current_version})
+                </span>
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {updateInfo.can_auto_update ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAutoStartUpdate(true);
+                      setShowUpdateModal(true);
+                    }}
+                    className="icloud-btn-primary text-xs py-1 px-3"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Actualizar ahora
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleOpenUpdate}
+                    className="icloud-btn-secondary text-xs py-1 px-2.5"
+                  >
+                    Ver notas
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleOpenUpdate}
+                  className="icloud-btn-primary text-xs py-1 px-3"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Ver detalles
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Ocultar aviso de actualización"
+                onClick={() => setUpdateBannerDismissed(true)}
+                className="p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
         )}
 
-        {activeTab === "activity" && (
-          <ActivityView
-            refreshKey={`${snapshot.recent_activity[0]?.id ?? ""}:${snapshot.recent_activity.length}`}
-            showToast={showToast}
-          />
-        )}
+        <div className="flex-1 min-h-0 overflow-hidden">
+          {activeTab === "folders" && (
+            <FoldersView
+              pairs={config.pairs}
+              snapshot={snapshot}
+              onAddFolder={() => setShowAddFolder(true)}
+              onOpenSafetyApproval={(pairId) => setActiveApprovalPairId(pairId)}
+              onOpenConflicts={() => setShowConflictsModal(true)}
+              onOpenOAuthUpgrade={handleOpenOAuthModal}
+              onRefresh={() => refreshBootstrap(false)}
+              showToast={showToast}
+            />
+          )}
 
-        {activeTab === "settings" && (
-          <SettingsView
-            account={config.account}
-            settings={config.settings}
-            secretsInfo={secrets_info}
-            integration={integration}
-            traySupported={snapshot.context.tray_supported}
-            uiScale={uiScale}
-            onZoomIn={zoomIn}
-            onZoomOut={zoomOut}
-            onResetScale={resetScale}
-            onSaved={() => refreshBootstrap(false)}
-            onPatchLocalSettings={patchLocalSettings}
-            onOpenOAuthUpgrade={() => setShowOAuthModal(true)}
-            onDisconnected={() => refreshBootstrap(true)}
-            showToast={showToast}
-          />
-        )}
+          {activeTab === "activity" && (
+            <Suspense fallback={<ViewFallback />}>
+              <ActivityView
+                refreshKey={`${snapshot.recent_activity[0]?.id ?? ""}:${snapshot.recent_activity.length}`}
+                showToast={showToast}
+              />
+            </Suspense>
+          )}
+
+          {activeTab === "settings" && (
+            <Suspense fallback={<ViewFallback />}>
+              <SettingsView
+                account={config.account}
+                settings={config.settings}
+                secretsInfo={secrets_info}
+                integration={integration}
+                traySupported={snapshot.context.tray_supported}
+                uiScale={uiScale}
+                onZoomIn={zoomIn}
+                onZoomOut={zoomOut}
+                onResetScale={resetScale}
+                onDirtyChange={handleSettingsDirtyChange}
+                onSaved={() => refreshBootstrap(false)}
+                onPatchLocalSettings={patchLocalSettings}
+                onOpenOAuthUpgrade={handleOpenOAuthModal}
+                onDisconnected={() => refreshBootstrap(true)}
+                updateInfo={updateInfo}
+                checkingUpdates={checkingUpdates}
+                onCheckUpdates={() => checkForUpdates(false)}
+                onOpenUpdateModal={handleOpenUpdate}
+                showToast={showToast}
+              />
+            </Suspense>
+          )}
+        </div>
       </main>
 
-      {showAddFolder && (
-        <AddFolderModal
-          onClose={() => setShowAddFolder(false)}
-          onAdded={() => refreshBootstrap(false)}
-          showToast={showToast}
-        />
-      )}
+      <Suspense fallback={null}>
+        {showAddFolder && (
+          <AddFolderModal
+            onClose={() => setShowAddFolder(false)}
+            onAdded={() => refreshBootstrap(false)}
+            showToast={showToast}
+          />
+        )}
 
-      {showOAuthModal && (
-        <OAuthCredentialsModal
-          detectedJson={detectedOAuthJson}
-          onClearDetectedJson={clearDetectedOAuthJson}
-          usingCustomOAuth={config.account.using_custom_oauth}
-          clientIdPreview={config.account.client_id_preview}
-          canReconnectShared={!config.account.using_custom_oauth}
-          onClose={() => setShowOAuthModal(false)}
-          onSuccess={() => refreshBootstrap(true)}
-          showToast={showToast}
-        />
-      )}
+        {showOAuthModal && (
+          <OAuthCredentialsModal
+            detectedJson={detectedOAuthJson}
+            onClearDetectedJson={clearDetectedOAuthJson}
+            usingCustomOAuth={config.account.using_custom_oauth}
+            clientIdPreview={config.account.client_id_preview}
+            onClose={() => setShowOAuthModal(false)}
+            onSuccess={() => refreshBootstrap(true)}
+            showToast={showToast}
+          />
+        )}
 
-      {activeApproval && (
-        <SafetyApprovalModal
-          approval={activeApproval}
-          onClose={() => setActiveApprovalPairId(null)}
-          onResolved={() => refreshBootstrap(false)}
-          showToast={showToast}
-        />
-      )}
+        {activeApproval && (
+          <SafetyApprovalModal
+            approval={activeApproval}
+            onClose={() => setActiveApprovalPairId(null)}
+            onResolved={() => refreshBootstrap(false)}
+            showToast={showToast}
+          />
+        )}
 
-      {showConflictsModal && (
-        <ConflictResolverModal
-          onClose={() => setShowConflictsModal(false)}
-          onResolvedAll={() => refreshBootstrap(false)}
-          showToast={showToast}
-        />
-      )}
+        {showConflictsModal && (
+          <ConflictResolverModal
+            onClose={() => setShowConflictsModal(false)}
+            onResolvedAll={() => refreshBootstrap(false)}
+            showToast={showToast}
+          />
+        )}
+
+        {showUpdateModal && updateInfo?.update_available && (
+          <UpdateModal
+            updateInfo={updateInfo}
+            autoStart={autoStartUpdate}
+            onClose={() => {
+              setShowUpdateModal(false);
+              setAutoStartUpdate(false);
+            }}
+            showToast={showToast}
+          />
+        )}
+      </Suspense>
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
       <ScaleHud visible={scaleHudVisible} scale={uiScale} />

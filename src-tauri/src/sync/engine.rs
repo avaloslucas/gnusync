@@ -1,6 +1,6 @@
 use crate::config::{AppPaths, GlobalSettings, SyncMode, SyncPair};
 use crate::rclone::auth::REMOTE_NAME;
-use crate::rclone::parser::{parse_json_log_line, DryRunChange, FileOpKind, RcloneLogEvent, SyncStats};
+use crate::rclone::parser::{parse_json_log_line, DryRunChange, FileOpKind, RcloneLogEvent};
 use crate::rclone::{build_rclone_command, RcloneError};
 use crate::sync::safety::{compute_rclone_max_delete, resolve_exdev_safe_backup_dir, FilterEngine};
 use crate::system::secrets::{sanitize_secrets, SecretManager};
@@ -43,13 +43,11 @@ impl Default for EngineRunOptions {
 #[derive(Debug, Clone)]
 pub struct EngineRunOutcome {
     pub dry_run_changes: Vec<DryRunChange>,
-    pub touched_local_paths: Vec<PathBuf>,
-    pub backup_dir_used: Option<PathBuf>,
     pub filters_hash: String,
     pub used_resync: bool,
     pub conflicts_detected: usize,
     pub files_transferred: u64,
-    pub last_stats: Option<SyncStats>,
+    pub files_deleted: u64,
 }
 
 /// Resuelve el destino remoto de rclone.
@@ -125,13 +123,11 @@ where
     if (pair.mode == SyncMode::Bidirectional && pair.protect_deletes) || opts.safe_merge_only {
         let mut combined = EngineRunOutcome {
             dry_run_changes: Vec::new(),
-            touched_local_paths: Vec::new(),
-            backup_dir_used: None,
             filters_hash: filters_hash.clone(),
             used_resync: false,
             conflicts_detected: 0,
             files_transferred: 0,
-            last_stats: None,
+            files_deleted: 0,
         };
 
         let do_upload = matches!(
@@ -158,15 +154,13 @@ where
                 paths,
                 secrets,
                 &args_up,
-                &pair.local_path,
-                false,
                 &mut cancel_rx,
                 &mut on_event,
             )
             .await?;
             combined.dry_run_changes.extend(res1.dry_run_changes);
             combined.files_transferred += res1.files_transferred;
-            combined.last_stats = res1.last_stats;
+            combined.files_deleted += res1.files_deleted;
         }
 
         // Pasada 2: Remote -> Local
@@ -184,18 +178,13 @@ where
                 paths,
                 secrets,
                 &args_down,
-                &pair.local_path,
-                true,
                 &mut cancel_rx,
                 &mut on_event,
             )
             .await?;
             combined.dry_run_changes.extend(res2.dry_run_changes);
-            combined.touched_local_paths.extend(res2.touched_local_paths);
             combined.files_transferred += res2.files_transferred;
-            if res2.last_stats.is_some() {
-                combined.last_stats = res2.last_stats;
-            }
+            combined.files_deleted += res2.files_deleted;
         }
 
         return Ok(combined);
@@ -284,14 +273,11 @@ where
         paths,
         secrets,
         &args,
-        &pair.local_path,
-        matches!(pair.mode, SyncMode::Bidirectional | SyncMode::DownloadMirror),
         &mut cancel_rx,
         &mut on_event,
     )
     .await?;
 
-    res.backup_dir_used = backup_dir;
     res.filters_hash = filters_hash;
     res.used_resync = used_resync;
     Ok(res)
@@ -466,6 +452,10 @@ fn append_common_drive_and_perf_flags(
     args.push(transfers.to_string());
     args.push("--checkers".to_string());
     args.push(checkers.to_string());
+    // Liberar buffers de transferencia directo al SO (`munmap`) y reducir RAM por hilo de 16M a 4M
+    args.push("--use-mmap".to_string());
+    args.push("--buffer-size".to_string());
+    args.push("4M".to_string());
 
     if let Some(bw) = settings
         .bandwidth_limit
@@ -498,8 +488,6 @@ async fn execute_streaming_rclone<F>(
     paths: &AppPaths,
     secrets: &SecretManager,
     args: &[String],
-    local_root: &str,
-    track_local_touches: bool,
     cancel_rx: &mut watch::Receiver<bool>,
     on_event: &mut F,
 ) -> Result<EngineRunOutcome, RcloneError>
@@ -519,10 +507,9 @@ where
     let mut reader = BufReader::new(stderr).lines();
 
     let mut dry_run_changes = Vec::new();
-    let mut touched_local_paths = Vec::new();
     let mut conflicts_detected = 0usize;
     let mut files_transferred = 0u64;
-    let mut last_stats = None;
+    let mut files_deleted = 0u64;
     let mut auth_expired = false;
     let mut max_delete_exceeded = false;
     let mut error_lines = Vec::new();
@@ -532,10 +519,7 @@ where
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
                     graceful_terminate_child(&mut child).await;
-                    return Err(RcloneError::CommandFailed {
-                        code: None,
-                        message: "Sincronización pausada o cancelada por el usuario".into(),
-                    });
+                    return Err(RcloneError::Cancelled);
                 }
             }
             line_res = reader.next_line() => {
@@ -543,25 +527,23 @@ where
                     Some(line) => {
                         if let Some(ev) = parse_json_log_line(&line) {
                             match &ev {
-                                RcloneLogEvent::Stats(s) => {
-                                    last_stats = Some(s.clone());
-                                }
                                 RcloneLogEvent::DryRun(c) => {
                                     dry_run_changes.push(c.clone());
                                 }
-                                RcloneLogEvent::ConflictDetected { .. } => {
+                                RcloneLogEvent::ConflictDetected => {
                                     conflicts_detected += 1;
                                 }
-                                RcloneLogEvent::FileOp { kind, object, .. } => {
-                                    if matches!(kind, FileOpKind::Copied | FileOpKind::Uploaded | FileOpKind::Downloaded) {
-                                        files_transferred += 1;
-                                    }
-                                    // Nunca registrar `Uploaded` como toque local (rclone solo leyó el archivo)
-                                    if track_local_touches
-                                        && !object.is_empty()
-                                        && !matches!(kind, FileOpKind::Uploaded | FileOpKind::Skipped)
-                                    {
-                                        touched_local_paths.push(Path::new(local_root).join(object));
+                                RcloneLogEvent::FileOp { kind, .. } => {
+                                    match kind {
+                                        FileOpKind::Copied | FileOpKind::Uploaded | FileOpKind::Downloaded => {
+                                            files_transferred += 1;
+                                        }
+                                        FileOpKind::Deleted => {
+                                            files_deleted += 1;
+                                        }
+                                        FileOpKind::Renamed => {
+                                            files_transferred += 1;
+                                        }
                                     }
                                 }
                                 RcloneLogEvent::AuthExpired(_) => {
@@ -575,7 +557,7 @@ where
                                         error_lines.push(m.clone());
                                     }
                                 }
-                                RcloneLogEvent::Info(_) => {}
+                                RcloneLogEvent::Stats(_) => {}
                             }
                             on_event(ev);
                         }
@@ -611,13 +593,11 @@ where
 
     Ok(EngineRunOutcome {
         dry_run_changes,
-        touched_local_paths,
-        backup_dir_used: None,
         filters_hash: String::new(),
         used_resync: false,
         conflicts_detected,
         files_transferred,
-        last_stats,
+        files_deleted,
     })
 }
 
