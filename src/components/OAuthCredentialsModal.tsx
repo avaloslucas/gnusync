@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import type { OAuthClientCredentials } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 interface OAuthCredentialsModalProps {
   detectedJson: OAuthClientCredentials | null;
@@ -34,6 +35,7 @@ export function OAuthCredentialsModal({
   onSuccess,
   showToast,
 }: OAuthCredentialsModalProps) {
+  const { t } = useI18n();
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [sourceJsonPath, setSourceJsonPath] = useState<string | null>(null);
@@ -93,10 +95,7 @@ export function OAuthCredentialsModal({
         sourceJsonPath,
         secureDeleteSourceJson: secureDeleteJson,
       });
-      showToast(
-        "success",
-        "Credenciales propias actualizadas. Tus carpetas y su historial siguen intactos."
-      );
+      showToast("success", t("oauth.saved_toast"));
       onSuccess();
       onClose();
     } catch (e) {
@@ -111,7 +110,7 @@ export function OAuthCredentialsModal({
     setError(null);
     try {
       await invoke("reconnect_existing_oauth");
-      showToast("success", "Sesión de Google Drive reconectada con tus credenciales actuales.");
+      showToast("success", t("oauth.reconnected_existing_toast"));
       onSuccess();
       onClose();
     } catch (e) {
@@ -131,7 +130,7 @@ export function OAuthCredentialsModal({
         sourceJsonPath: null,
         secureDeleteSourceJson: false,
       });
-      showToast("success", "Sesión de Google Drive reconectada.");
+      showToast("success", t("oauth.reconnected_shared_toast"));
       onSuccess();
       onClose();
     } catch (e) {
@@ -143,7 +142,7 @@ export function OAuthCredentialsModal({
 
   const safeOpenUrl = (url: string) => {
     openUrl(url).catch((e) =>
-      showToast("error", `No se pudo abrir el enlace en el navegador: ${String(e)}`)
+      showToast("error", t("onboarding.open_url_error", { error: String(e) }))
     );
   };
 
@@ -159,23 +158,21 @@ export function OAuthCredentialsModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Credenciales OAuth propias de Google Cloud"
+      aria-label={t("oauth.title")}
       className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div className="icloud-card w-full max-w-lg p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h3 className="text-base font-semibold">
-              Credenciales OAuth propias de Google Cloud
-            </h3>
+            <h3 className="text-base font-semibold">{t("oauth.title")}</h3>
             <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
-              Reconectá tu cuenta o migrá a cuota dedicada sin perder carpetas ni historial.
+              {t("oauth.subtitle")}
             </p>
           </div>
           <button
             type="button"
             disabled={busy}
-            aria-label="Cerrar"
+            aria-label={t("common.close")}
             onClick={onClose}
             className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
           >
@@ -188,10 +185,10 @@ export function OAuthCredentialsModal({
           <div className="rounded-xl bg-[#007AFF]/[0.08] border border-[#007AFF]/20 p-3.5 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs space-y-0.5 min-w-0 flex-1">
               <p className="font-semibold text-[#007AFF]">
-                Re-autorizar con tus credenciales guardadas
+                {t("oauth.reauth_title")}
               </p>
               <p className="text-[0.6875rem] text-black/65 dark:text-white/65 truncate font-mono">
-                {clientIdPreview ?? "Credenciales propias configuradas"}
+                {clientIdPreview ?? t("oauth.reauth_fallback")}
               </p>
             </div>
             <button
@@ -203,12 +200,12 @@ export function OAuthCredentialsModal({
               {busyMode === "reconnect-existing" ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  Autorizando…
+                  {t("oauth.authorizing")}
                 </>
               ) : (
                 <>
                   <RefreshCw className="w-3.5 h-3.5" />
-                  Reconectar en 1 clic
+                  {t("oauth.reconnect_1click")}
                 </>
               )}
             </button>
@@ -225,7 +222,7 @@ export function OAuthCredentialsModal({
             }
             className="icloud-btn-secondary text-xs py-1.5"
           >
-            1. Habilitar Drive API <ExternalLink className="w-3 h-3" />
+            {t("oauth.btn_enable_api")} <ExternalLink className="w-3 h-3" />
           </button>
           <button
             type="button"
@@ -234,7 +231,7 @@ export function OAuthCredentialsModal({
             }
             className="icloud-btn-secondary text-xs py-1.5"
           >
-            2. Crear cliente Desktop <ExternalLink className="w-3 h-3" />
+            {t("oauth.btn_create_client")} <ExternalLink className="w-3 h-3" />
           </button>
           <button
             type="button"
@@ -242,23 +239,23 @@ export function OAuthCredentialsModal({
             className="icloud-btn-secondary text-xs py-1.5"
           >
             <FileJson className="w-3.5 h-3.5" />
-            Importar JSON
+            {t("oauth.btn_import_json")}
           </button>
         </div>
 
         <div className="rounded-xl bg-amber-500/[0.08] border border-amber-500/20 px-3 py-2 flex items-start gap-2 text-[0.6875rem] text-amber-900 dark:text-amber-200">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
           <span>
-            <strong>Tip para evitar que caduque cada 7 días:</strong> en Google Cloud Console →{" "}
-            <em>Pantalla de consentimiento OAuth</em>, hacé clic en <strong>Publish App</strong>{" "}
-            (no requiere verificación si es solo para tu cuenta).
+            <strong>{t("oauth.tip_strong")}</strong> {t("oauth.tip_1")}{" "}
+            <em>{t("oauth.tip_consent")}</em>
+            {t("oauth.tip_2")} <strong>Publish App</strong> {t("oauth.tip_3")}
           </span>
         </div>
 
         {watching && (
           <div className="inline-flex items-center gap-1.5 text-[0.6875rem] text-emerald-700 dark:text-emerald-300">
             <Radar className="w-3.5 h-3.5 animate-pulse" />
-            Vigilando ~/Descargas para capturar client_secret_*.json automáticamente…
+            {t("oauth.watching_downloads")}
           </div>
         )}
 
@@ -293,7 +290,7 @@ export function OAuthCredentialsModal({
               />
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
               <span className="truncate">
-                Eliminar {sourceJsonPath.split("/").pop()} de Descargas tras importar
+                {t("oauth.delete_json_after", { file: sourceJsonPath.split("/").pop() ?? "" })}
               </span>
             </label>
           )}
@@ -315,14 +312,14 @@ export function OAuthCredentialsModal({
                 className="text-xs text-black/65 dark:text-white/65 hover:text-[#007AFF] underline underline-offset-2 cursor-pointer disabled:opacity-50"
               >
                 {busyMode === "reconnect-shared"
-                  ? "Reconectando…"
-                  : "Reconectar con clave compartida"}
+                  ? t("oauth.reconnecting")
+                  : t("oauth.reconnect_shared")}
               </button>
             )}
           </div>
           <div className="flex items-center gap-2">
             <button type="button" disabled={busy} onClick={onClose} className="icloud-btn-secondary">
-              Cancelar
+              {t("common.cancel")}
             </button>
             <button
               type="button"
@@ -333,12 +330,12 @@ export function OAuthCredentialsModal({
               {busyMode === "save" ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  Re-autorizando…
+                  {t("oauth.reauthorizing")}
                 </>
               ) : (
                 <>
                   <KeyRound className="w-4 h-4" />
-                  Guardar y re-autorizar
+                  {t("oauth.save_reauth")}
                 </>
               )}
             </button>

@@ -14,6 +14,7 @@ import {
 import { useAllLiveStats } from "../hooks/liveStatsStore";
 import type { ActivityEntry, TrashItem } from "../types/gnusync";
 import { formatBytes, formatRelativeTime, formatSpeed } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 interface ActivityViewProps {
   refreshKey?: string;
@@ -21,6 +22,7 @@ interface ActivityViewProps {
 }
 
 export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
+  const { lang, t } = useI18n();
   const [subTab, setSubTab] = useState<"history" | "trash">("history");
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
   const [trash, setTrash] = useState<TrashItem[]>([]);
@@ -78,7 +80,7 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
     setRestoringId(item.id);
     try {
       const restored = await invoke<string>("restore_from_trash", { trashId: item.id });
-      showToast("success", `Archivo restaurado en: ${restored}`);
+      showToast("success", t("activity.restored_toast", { path: restored }));
       loadData();
     } catch (e) {
       showToast("error", String(e));
@@ -101,9 +103,9 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
     <div className="h-full overflow-y-auto p-6 md:p-8 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-semibold tracking-tight">Actividad y Papelera</h2>
+          <h2 className="text-xl font-semibold tracking-tight">{t("activity.title")}</h2>
           <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
-            Transferencias en tiempo real, historial y restauración local en 1 clic.
+            {t("activity.subtitle")}
           </p>
         </div>
 
@@ -112,8 +114,8 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
             type="button"
             onClick={loadData}
             disabled={refreshing}
-            title="Actualizar lista"
-            aria-label="Actualizar lista"
+            title={t("activity.refresh_title")}
+            aria-label={t("activity.refresh_title")}
             className="icloud-btn-secondary py-1.5 px-2.5 text-xs"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
@@ -130,7 +132,7 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
             >
               <span className="inline-flex items-center gap-1.5">
                 <History className="w-3.5 h-3.5" />
-                Historial
+                {t("activity.tab_history")}
               </span>
             </button>
             <button
@@ -144,7 +146,7 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
             >
               <span className="inline-flex items-center gap-1.5">
                 <RotateCcw className="w-3.5 h-3.5" />
-                Papelera de Recuperación
+                {t("activity.tab_trash")}
               </span>
             </button>
           </div>
@@ -163,8 +165,8 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
             onChange={(e) => setQuery(e.target.value)}
             placeholder={
               subTab === "history"
-                ? "Buscar archivo o carpeta en el historial…"
-                : "Buscar archivo en la Papelera de Recuperación…"
+                ? t("activity.search_history")
+                : t("activity.search_trash")
             }
             className="icloud-input pl-9 text-xs"
           />
@@ -173,12 +175,12 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
         {subTab === "history" && (
           <div className="flex flex-wrap gap-1">
             {[
-              ["all", "Todos"],
-              ["uploaded", "Subidos"],
-              ["downloaded", "Descargados"],
-              ["deleted", "Eliminados"],
-              ["conflict", "Conflictos"],
-              ["error", "Errores"],
+              ["all", t("activity.filter_all")],
+              ["uploaded", t("activity.filter_uploaded")],
+              ["downloaded", t("activity.filter_downloaded")],
+              ["deleted", t("activity.filter_deleted")],
+              ["conflict", t("activity.filter_conflict")],
+              ["error", t("activity.filter_error")],
             ].map(([id, label]) => (
               <button
                 type="button"
@@ -202,11 +204,11 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
           {!loadedHistoryOnce && refreshing ? (
             <div className="p-10 flex items-center justify-center gap-2 text-xs text-black/60 dark:text-white/60">
               <Loader2 className="w-4 h-4 animate-spin" />
-              Cargando historial…
+              {t("activity.loading_history")}
             </div>
           ) : activity.length === 0 ? (
             <div className="p-10 text-center text-xs text-black/60 dark:text-white/60">
-              Todavía no hay eventos registrados con este filtro.
+              {t("activity.empty_history")}
             </div>
           ) : (
             activity.map((item) => (
@@ -231,7 +233,7 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
                   </div>
                 </div>
                 <span className="text-[0.6875rem] text-black/60 dark:text-white/60 shrink-0">
-                  {formatRelativeTime(item.created_at)}
+                  {formatRelativeTime(item.created_at, lang)}
                 </span>
               </div>
             ))
@@ -242,19 +244,18 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
           {!loadedTrashOnce && refreshing ? (
             <div className="p-10 flex items-center justify-center gap-2 text-xs text-black/60 dark:text-white/60">
               <Loader2 className="w-4 h-4 animate-spin" />
-              Cargando Papelera de Recuperación…
+              {t("activity.loading_trash")}
             </div>
           ) : filteredTrash.length === 0 ? (
             <div className="p-10 text-center space-y-1.5">
               <RotateCcw className="w-6 h-6 mx-auto text-black/45 dark:text-white/45" />
               <p className="text-xs font-medium">
                 {trash.length === 0
-                  ? "Tu Papelera de Recuperación está vacía"
-                  : "Sin coincidencias en la Papelera de Recuperación"}
+                  ? t("activity.empty_trash_title")
+                  : t("activity.empty_trash_search")}
               </p>
               <p className="text-[0.6875rem] text-black/60 dark:text-white/60 max-w-sm mx-auto">
-                Cualquier archivo local desplazado por una sincronización entrante o
-                resolución de conflicto se resguarda automáticamente aquí para restaurarlo en 1 clic.
+                {t("activity.empty_trash_desc")}
               </p>
             </div>
           ) : (
@@ -268,8 +269,8 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
                     {item.original_local_path}
                   </p>
                   <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
-                    {item.pair_name} · {formatBytes(item.size_bytes)} · Resguardado{" "}
-                    {formatRelativeTime(item.moved_at)}
+                    {item.pair_name} · {formatBytes(item.size_bytes)} ·{" "}
+                    {t("activity.trash_backed_up", { time: formatRelativeTime(item.moved_at, lang) })}
                   </p>
                 </div>
                 <button
@@ -281,12 +282,12 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
                   {restoringId === item.id ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      Restaurando…
+                      {t("activity.restoring")}
                     </>
                   ) : (
                     <>
                       <RotateCcw className="w-3.5 h-3.5" />
-                      Restaurar
+                      {t("activity.restore")}
                     </>
                   )}
                 </button>
@@ -300,9 +301,10 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
 }
 
 function ActiveTransfersCard() {
+  const { t } = useI18n();
   const liveStats = useAllLiveStats();
   const activeTransfers = Object.entries(liveStats).flatMap(([pairId, st]) =>
-    st.transferring.map((t) => ({ pairId, ...t }))
+    st.transferring.map((item) => ({ pairId, ...item }))
   );
 
   if (activeTransfers.length === 0) return null;
@@ -311,7 +313,7 @@ function ActiveTransfersCard() {
     <div className="icloud-card p-4 space-y-3 border-[#007AFF]/25">
       <div className="flex items-center gap-2 text-xs font-semibold text-[#007AFF]">
         <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-        Transferencias activas ({activeTransfers.length})
+        {t("activity.active_transfers", { count: activeTransfers.length })}
       </div>
       <div className="space-y-2.5">
         {activeTransfers.map((t, idx) => (

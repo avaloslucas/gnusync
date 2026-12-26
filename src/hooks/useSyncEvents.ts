@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { pruneInactiveLiveStats, setPairLiveStats } from "./liveStatsStore";
+import { useI18n } from "../i18n";
 import type {
   BootstrapPayload,
   DriveProfile,
@@ -21,6 +22,9 @@ export interface ToastItem {
 const PROFILE_TTL_MS = 5 * 60 * 1000;
 
 export function useGNUSync() {
+  const { setLangLocal, t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [profile, setProfile] = useState<DriveProfile | null>(null);
@@ -91,6 +95,9 @@ export function useGNUSync() {
       try {
         const data = await invoke<BootstrapPayload>("get_bootstrap");
         setBootstrap(data);
+        if (data.config.settings.language) {
+          setLangLocal(data.config.settings.language);
+        }
         const acc = data.config.account;
         if (acc) {
           const accKey = `${acc.email ?? ""}|${acc.connected_at}`;
@@ -107,14 +114,14 @@ export function useGNUSync() {
           setProfileError(false);
         }
       } catch (e) {
-        const msg = `Error cargando GNUSync: ${String(e)}`;
+        const msg = tRef.current("app.load_error", { error: String(e) });
         setBootstrapError(msg);
         showToast("error", msg);
       } finally {
         setLoading(false);
       }
     },
-    [fetchProfile, showToast]
+    [fetchProfile, setLangLocal, showToast]
   );
 
   const patchLocalSettings = useCallback((partial: Partial<GlobalSettings>) => {
@@ -162,11 +169,11 @@ export function useGNUSync() {
 
     const unlistenOAuth = listen<OAuthClientCredentials>("gnusync:oauth-json-detected", (ev) => {
       setDetectedOAuthJson(ev.payload);
-      showToast("success", "¡Credenciales de Google Cloud detectadas automáticamente en Descargas!");
+      showToast("success", tRef.current("app.oauth_detected_toast"));
     });
 
-    const unlistenTray = listen<string>("gnusync:tray-unavailable", (ev) => {
-      showToast("warn", ev.payload);
+    const unlistenTray = listen<string>("gnusync:tray-unavailable", () => {
+      showToast("warn", tRef.current("app.tray_unavailable_toast"));
     });
 
     return () => {

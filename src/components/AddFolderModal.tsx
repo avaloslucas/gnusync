@@ -14,7 +14,13 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { SYNC_MODE_OPTIONS, type PreSyncSummary, type RemoteDirEntry, type SyncMode } from "../types/gnusync";
+import {
+  getSyncModeOptions,
+  type PreSyncSummary,
+  type RemoteDirEntry,
+  type SyncMode,
+} from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 interface AddFolderModalProps {
   onClose: () => void;
@@ -23,6 +29,8 @@ interface AddFolderModalProps {
 }
 
 export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalProps) {
+  const { lang, t } = useI18n();
+  const syncModeOptions = getSyncModeOptions(lang);
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [localPath, setLocalPath] = useState("");
   const [name, setName] = useState("");
@@ -58,7 +66,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
       setRemoteDirs(list);
     } catch (e) {
       if (seq === dirReqSeqRef.current) {
-        setError(`No se pudieron listar carpetas de Drive: ${String(e)}`);
+        setError(t("add_folder.list_dirs_error", { error: String(e) }));
       }
     } finally {
       if (seq === dirReqSeqRef.current) {
@@ -78,15 +86,15 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
       const selected = await open({
         directory: true,
         multiple: false,
-        title: "Seleccioná la carpeta local para sincronizar",
+        title: t("add_folder.pick_title"),
       });
       if (selected && typeof selected === "string") {
         setLocalPath(selected);
-        const base = selected.split("/").filter(Boolean).pop() ?? "Carpeta";
+        const base = selected.split("/").filter(Boolean).pop() ?? t("common.folder_fallback");
         setName(base);
       }
     } catch (e) {
-      setError(`No se pudo abrir el selector de carpetas: ${String(e)}`);
+      setError(t("add_folder.pick_error", { error: String(e) }));
     }
   };
 
@@ -117,7 +125,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
     setError(null);
     try {
       const summary = await invoke<PreSyncSummary>("preview_new_pair", {
-        name: name.trim() || "Carpeta",
+        name: name.trim() || t("common.folder_fallback"),
         localPath,
         remotePath,
         mode,
@@ -126,7 +134,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
       });
       setPreview(summary);
     } catch (e) {
-      setError(`No se pudo generar la previsualización: ${String(e)}`);
+      setError(t("add_folder.preview_error", { error: String(e) }));
     } finally {
       setLoadingPreview(false);
     }
@@ -135,7 +143,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
   const handleConfirmAdd = async () => {
     setSaving(true);
     setError(null);
-    const displayName = name.trim() || "Carpeta";
+    const displayName = name.trim() || t("common.folder_fallback");
     try {
       await invoke("add_sync_pair", {
         name: displayName,
@@ -145,7 +153,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
         protectDeletes,
         excludes: parsedExcludes(),
       });
-      showToast("success", `Carpeta '${displayName}' vinculada. Sincronización iniciada.`);
+      showToast("success", t("add_folder.linked_toast", { name: displayName }));
       onAdded();
       onClose();
     } catch (e) {
@@ -174,26 +182,26 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Vincular carpeta con Google Drive"
+      aria-label={t("add_folder.title")}
       className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div className="icloud-card w-full max-w-xl p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto">
         <div className="flex items-start justify-between">
           <div>
-            <h3 className="text-base font-semibold">Vincular carpeta con Google Drive</h3>
+            <h3 className="text-base font-semibold">{t("add_folder.title")}</h3>
             <p className="text-xs text-black/55 dark:text-white/55 mt-0.5">
-              Paso {step} de 3 ·{" "}
+              {t("add_folder.step_label", { step })}{" "}
               {step === 1
-                ? "Elegí la carpeta local"
+                ? t("add_folder.step1_sub")
                 : step === 2
-                ? "Elegí el destino en Google Drive"
-                : "Modo de sincronización y vista previa"}
+                ? t("add_folder.step2_sub")
+                : t("add_folder.step3_sub")}
             </p>
           </div>
           <button
             type="button"
             disabled={saving}
-            aria-label="Cerrar"
+            aria-label={t("common.close")}
             onClick={onClose}
             className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
           >
@@ -211,33 +219,33 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
         {step === 1 && (
           <div className="space-y-4">
             <div className="space-y-2">
-              <label className="block text-xs font-medium">Carpeta en esta PC</label>
+              <label className="block text-xs font-medium">{t("add_folder.local_label")}</label>
               <div className="flex gap-2">
                 <input
                   value={localPath}
                   onChange={(e) => setLocalPath(e.target.value)}
-                  placeholder="/home/usuario/Documentos"
+                  placeholder={t("add_folder.local_placeholder")}
                   className="icloud-input font-mono text-xs"
                 />
                 <button type="button" onClick={handlePickLocal} className="icloud-btn-secondary shrink-0">
-                  Explorar…
+                  {t("add_folder.browse")}
                 </button>
               </div>
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium">Nombre visible en GNUSync</label>
+              <label className="block text-xs font-medium">{t("add_folder.name_label")}</label>
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Documentos"
+                placeholder={t("add_folder.name_placeholder")}
                 className="icloud-input"
               />
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={onClose} className="icloud-btn-secondary">
-                Cancelar
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -245,7 +253,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 onClick={() => goToStep(2)}
                 className="icloud-btn-primary"
               >
-                Siguiente: Elegir en Drive
+                {t("add_folder.next_drive")}
               </button>
             </div>
           </div>
@@ -260,7 +268,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 onClick={() => setRemotePath("")}
                 className="font-medium text-[#007AFF] hover:underline cursor-pointer"
               >
-                Mi unidad
+                {t("add_folder.my_drive")}
               </button>
               {breadcrumbs.map((seg, idx) => {
                 const sub = breadcrumbs.slice(0, idx + 1).join("/");
@@ -283,11 +291,11 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
               {loadingDirs ? (
                 <div className="h-full flex items-center justify-center gap-2 text-xs text-black/50 dark:text-white/50">
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  Cargando carpetas de Google Drive…
+                  {t("add_folder.loading_dirs")}
                 </div>
               ) : remoteDirs.length === 0 ? (
-                <div className="h-full flex items-center justify-center text-xs text-black/45 dark:text-white/45">
-                  No hay subcarpetas aquí. Podés usar esta ubicación o crear una nueva abajo.
+                <div className="h-full flex items-center justify-center text-xs text-black/45 dark:text-white/45 px-4 text-center">
+                  {t("add_folder.empty_dirs")}
                 </div>
               ) : (
                 remoteDirs.map((dir) => (
@@ -318,7 +326,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                     handleCreateRemoteFolder();
                   }
                 }}
-                placeholder="Crear carpeta nueva en Drive aquí…"
+                placeholder={t("add_folder.new_folder_placeholder")}
                 className="icloud-input text-xs"
               />
               <button
@@ -332,22 +340,22 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 ) : (
                   <FolderPlus className="w-3.5 h-3.5" />
                 )}
-                Crear
+                {t("common.create")}
               </button>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               <button type="button" onClick={() => goToStep(1)} className="icloud-btn-secondary">
-                Atrás
+                {t("common.back")}
               </button>
               <button
                 type="button"
                 onClick={() => goToStep(3)}
                 className="icloud-btn-primary max-w-full"
-                title={`Drive:/${remotePath || "(Raíz)"}`}
+                title={`Drive:/${remotePath || t("common.root")}`}
               >
                 <span className="truncate max-w-[16rem]">
-                  Usar: Drive:/{remotePath || "(Raíz)"}
+                  {t("add_folder.use_dest", { path: remotePath || t("common.root") })}
                 </span>
               </button>
             </div>
@@ -358,7 +366,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
         {step === 3 && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {SYNC_MODE_OPTIONS.map(({ mode: m, title, desc }) => {
+              {syncModeOptions.map(({ mode: m, title, desc }) => {
                 const Icon =
                   m === "bidirectional"
                     ? ArrowLeftRight
@@ -404,17 +412,17 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
               <div className="text-xs">
                 <span className="font-semibold flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300">
                   <Shield className="w-3.5 h-3.5" />
-                  Activar "Proteger contra borrados"
+                  {t("add_folder.protect_title")}
                 </span>
                 <p className="text-[0.6875rem] text-black/60 dark:text-white/60 mt-0.5">
-                  Propaga archivos nuevos y ediciones, pero bloquea cualquier eliminación.
+                  {t("add_folder.protect_desc")}
                 </p>
               </div>
             </label>
 
             <div>
               <label className="block text-xs font-medium mb-1">
-                Exclusiones adicionales para esta carpeta (opcional, una por línea)
+                {t("add_folder.excludes_label")}
               </label>
               <textarea
                 rows={2}
@@ -433,7 +441,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5 text-[#007AFF]" />
-                  Resumen previo antes de sincronizar
+                  {t("add_folder.preview_title")}
                 </span>
                 <button
                   type="button"
@@ -441,32 +449,38 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                   onClick={handleRunPreview}
                   className="text-xs font-medium text-[#007AFF] hover:underline cursor-pointer"
                 >
-                  {loadingPreview ? "Analizando…" : preview ? "Volver a simular" : "Simular ahora"}
+                  {loadingPreview
+                    ? t("add_folder.preview_analyzing")
+                    : preview
+                    ? t("add_folder.preview_rerun")
+                    : t("add_folder.preview_run")}
                 </button>
               </div>
 
               {preview ? (
                 <div className="space-y-1.5 text-xs">
                   <p className="text-black/75 dark:text-white/80">
-                    <strong>{preview.creates + preview.updates}</strong> archivos por transferir ·{" "}
-                    <strong>{preview.deletes}</strong> borrados ·{" "}
-                    <strong>{preview.gdocs_skipped}</strong> Google Docs permanecerán solo en Drive web ·{" "}
-                    <strong>{preview.excluded_local_count}</strong> omitidos por reglas.
+                    <strong>{preview.creates + preview.updates}</strong>{" "}
+                    {t("add_folder.preview_stats_1")}{" "}
+                    <strong>{preview.deletes}</strong> {t("add_folder.preview_stats_2")}{" "}
+                    <strong>{preview.gdocs_skipped}</strong> {t("add_folder.preview_stats_3")}{" "}
+                    <strong>{preview.excluded_local_count}</strong> {t("add_folder.preview_stats_4")}
                   </p>
                   {preview.deletes > 0 && (
                     <div className="flex items-start gap-2 text-[0.6875rem] text-amber-800 dark:text-amber-300 bg-amber-500/10 rounded-lg p-2">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                       <span>
-                        Este modo eliminaría {preview.deletes} archivo(s) en destino. Si no querés borrar nada, activá{" "}
-                        <strong>Proteger contra borrados</strong> o elegí{" "}
-                        <strong>Bidireccional</strong>.
+                        {t("add_folder.preview_delete_warn_1", { count: preview.deletes })}{" "}
+                        <strong>{t("add_folder.preview_delete_warn_2")}</strong>{" "}
+                        {t("add_folder.preview_delete_warn_3")}{" "}
+                        <strong>{t("add_folder.preview_delete_warn_4")}</strong>.
                       </span>
                     </div>
                   )}
                   {preview.changes.length > 0 && (
                     <details className="text-[0.6875rem] text-black/65 dark:text-white/65 pt-0.5">
                       <summary className="cursor-pointer font-medium hover:underline">
-                        Ver detalle de cambios ({preview.changes.length})
+                        {t("add_folder.preview_details", { count: preview.changes.length })}
                       </summary>
                       <ul className="mt-1.5 max-h-32 overflow-y-auto space-y-1 font-mono bg-black/[0.04] dark:bg-black/30 rounded-lg p-2 select-text">
                         {preview.changes.slice(0, 40).map((c, idx) => (
@@ -476,7 +490,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                         ))}
                         {preview.changes.length > 40 && (
                           <li className="italic opacity-75">
-                            …y {preview.changes.length - 40} cambio(s) más
+                            {t("add_folder.preview_more", { count: preview.changes.length - 40 })}
                           </li>
                         )}
                       </ul>
@@ -485,14 +499,14 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 </div>
               ) : (
                 <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
-                  Podés simular antes de vincular para ver exactamente qué archivos se moverán y cuántos Google Docs viven solo en la web.
+                  {t("add_folder.preview_hint")}
                 </p>
               )}
             </div>
 
             <div className="flex justify-between pt-2">
               <button type="button" onClick={() => goToStep(2)} className="icloud-btn-secondary">
-                Atrás
+                {t("common.back")}
               </button>
               <button
                 type="button"
@@ -503,10 +517,10 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 {saving ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    Vinculando…
+                    {t("add_folder.linking")}
                   </>
                 ) : (
-                  "Vincular y sincronizar"
+                  t("add_folder.link_and_sync")
                 )}
               </button>
             </div>

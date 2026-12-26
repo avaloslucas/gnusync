@@ -9,7 +9,8 @@ import {
   Shield,
   X,
 } from "lucide-react";
-import { SYNC_MODE_OPTIONS, type SyncMode, type SyncPair } from "../types/gnusync";
+import { getSyncModeOptions, type SyncMode, type SyncPair } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 interface EditFolderModalProps {
   pair: SyncPair;
@@ -24,6 +25,8 @@ export function EditFolderModal({
   onSaved,
   showToast,
 }: EditFolderModalProps) {
+  const { lang, t } = useI18n();
+  const syncModeOptions = getSyncModeOptions(lang);
   const [name, setName] = useState<string>(pair.name);
   const [mode, setMode] = useState<SyncMode>(pair.mode);
   const [protectDeletes, setProtectDeletes] = useState<boolean>(pair.protect_deletes);
@@ -47,7 +50,7 @@ export function EditFolderModal({
         protectDeletes,
         excludes,
       });
-      showToast("success", `Opciones de '${trimmedName}' actualizadas y aplicadas.`);
+      showToast("success", t("edit_folder.updated_toast", { name: trimmedName }));
       onSaved();
       onClose();
     } catch (e) {
@@ -55,7 +58,7 @@ export function EditFolderModal({
     } finally {
       setSaving(false);
     }
-  }, [excludesText, mode, name, onClose, onSaved, pair.id, pair.name, protectDeletes, showToast]);
+  }, [excludesText, mode, name, onClose, onSaved, pair.id, pair.name, protectDeletes, showToast, t]);
 
   const handleSaveRef = useRef(handleSave);
   handleSaveRef.current = handleSave;
@@ -76,24 +79,24 @@ export function EditFolderModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`Editar carpeta ${pair.name}`}
+      aria-label={t("edit_folder.aria", { name: pair.name })}
       className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div className="icloud-card w-full max-w-xl p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-base font-semibold truncate">
-              Editar carpeta · {pair.name}
+              {t("edit_folder.title", { name: pair.name })}
             </h3>
             <p className="text-xs text-black/55 dark:text-white/55 mt-0.5 font-mono truncate select-text">
-              {pair.local_path} ↔ Drive:/{pair.remote_path || "(Raíz)"}
+              {pair.local_path} ↔ Drive:/{pair.remote_path || t("common.root")}
             </p>
           </div>
           <button
             type="button"
             disabled={saving}
             onClick={onClose}
-            aria-label="Cerrar"
+            aria-label={t("common.close")}
             className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
           >
             <X className="w-4 h-4" />
@@ -101,7 +104,7 @@ export function EditFolderModal({
         </div>
 
         <div>
-          <label className="block text-xs font-medium mb-1">Nombre visible</label>
+          <label className="block text-xs font-medium mb-1">{t("edit_folder.name_label")}</label>
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -111,7 +114,7 @@ export function EditFolderModal({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          {SYNC_MODE_OPTIONS.map(({ mode: m, title, desc }) => {
+          {syncModeOptions.map(({ mode: m, title, desc }) => {
             const Icon =
               m === "bidirectional"
                 ? ArrowLeftRight
@@ -151,17 +154,17 @@ export function EditFolderModal({
           <div className="text-xs">
             <span className="font-semibold flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300">
               <Shield className="w-3.5 h-3.5" />
-              Proteger contra borrados
+              {t("edit_folder.protect_title")}
             </span>
             <p className="text-[0.6875rem] text-black/60 dark:text-white/60 mt-0.5">
-              Propaga archivos nuevos y ediciones, pero bloquea cualquier eliminación.
+              {t("edit_folder.protect_desc")}
             </p>
           </div>
         </label>
 
         <div>
           <label className="block text-xs font-medium mb-1">
-            Exclusiones específicas de esta carpeta (una regla por línea)
+            {t("edit_folder.excludes_label")}
           </label>
           <textarea
             rows={4}
@@ -171,7 +174,7 @@ export function EditFolderModal({
             className="icloud-input font-mono text-xs"
           />
           <p className="text-[0.6875rem] text-black/50 dark:text-white/50 mt-1">
-            Si había una sincronización en curso, se reiniciará automáticamente con las nuevas reglas.
+            {t("edit_folder.restart_hint")}
           </p>
         </div>
 
@@ -188,7 +191,7 @@ export function EditFolderModal({
             onClick={onClose}
             className="icloud-btn-secondary"
           >
-            Cancelar
+            {t("common.cancel")}
           </button>
           <button
             type="button"
@@ -199,12 +202,12 @@ export function EditFolderModal({
             {saving ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Guardando…
+                {t("common.saving")}
               </>
             ) : (
               <>
                 <Save className="w-4 h-4" />
-                Guardar cambios
+                {t("common.save_changes")}
               </>
             )}
           </button>

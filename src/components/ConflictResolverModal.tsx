@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { ConflictPreview, ConflictRecord } from "../types/gnusync";
 import { formatBytes, formatRelativeTime } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 interface ConflictResolverModalProps {
   onClose: () => void;
@@ -25,6 +26,7 @@ export function ConflictResolverModal({
   onResolvedAll,
   showToast,
 }: ConflictResolverModalProps) {
+  const { lang, t } = useI18n();
   const [conflicts, setConflicts] = useState<ConflictRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [preview, setPreview] = useState<ConflictPreview | null>(null);
@@ -49,7 +51,7 @@ export function ConflictResolverModal({
         setPreview(null);
       }
     } catch (e) {
-      setListError(`No se pudieron cargar los conflictos: ${String(e)}`);
+      setListError(t("conflicts.load_error", { error: String(e) }));
     } finally {
       setLoading(false);
     }
@@ -72,7 +74,7 @@ export function ConflictResolverModal({
       .catch((e) => {
         if (!cancelled) {
           setPreview(null);
-          setPreviewError(`No se pudo cargar la vista previa: ${String(e)}`);
+          setPreviewError(t("conflicts.preview_error", { error: String(e) }));
         }
       })
       .finally(() => {
@@ -81,7 +83,7 @@ export function ConflictResolverModal({
     return () => {
       cancelled = true;
     };
-  }, [selectedId]);
+  }, [selectedId, t]);
 
   const handleResolve = async (choice: "keep_local" | "keep_drive" | "keep_both") => {
     if (!selectedId) return;
@@ -91,8 +93,8 @@ export function ConflictResolverModal({
       showToast(
         "success",
         choice === "keep_both"
-          ? "Ambas versiones conservadas (la copia alternativa fue renombrada para evitar bucles)."
-          : "Conflicto resuelto. La versión descartada quedó en tu Papelera de Recuperación."
+          ? t("conflicts.resolved_both_toast")
+          : t("conflicts.resolved_one_toast")
       );
       const next = conflicts.filter((c) => c.id !== selectedId);
       setConflicts(next);
@@ -111,7 +113,7 @@ export function ConflictResolverModal({
 
   const safeOpenFile = (path: string) => {
     openPath(path).catch((e) =>
-      showToast("error", `No se pudo abrir el archivo: ${String(e)}`)
+      showToast("error", t("conflicts.open_file_error", { error: String(e) }))
     );
   };
 
@@ -129,23 +131,23 @@ export function ConflictResolverModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Resolutor visual de conflictos"
+      aria-label={t("conflicts.aria")}
       className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div className="icloud-card w-full max-w-3xl p-5 sm:p-6 gap-4 shadow-2xl max-h-[90vh] flex flex-col">
         <div className="flex items-start justify-between gap-3 shrink-0">
           <div>
             <h3 className="text-base font-semibold">
-              Resolutor visual de conflictos ({conflicts.length})
+              {t("conflicts.title", { count: conflicts.length })}
             </h3>
             <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
-              Compará ambas versiones lado a lado. La versión descartada siempre se guarda en tu Papelera de Recuperación.
+              {t("conflicts.subtitle")}
             </p>
           </div>
           <button
             type="button"
             disabled={resolving}
-            aria-label="Cerrar"
+            aria-label={t("common.close")}
             onClick={onClose}
             className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
           >
@@ -156,7 +158,7 @@ export function ConflictResolverModal({
         {loading ? (
           <div className="py-12 flex items-center justify-center gap-2 text-xs text-black/60 dark:text-white/60">
             <Loader2 className="w-4 h-4 animate-spin" />
-            Cargando conflictos…
+            {t("conflicts.loading")}
           </div>
         ) : listError ? (
           <div className="py-8 text-center space-y-3">
@@ -164,13 +166,13 @@ export function ConflictResolverModal({
               {listError}
             </div>
             <button type="button" onClick={loadConflicts} className="icloud-btn-secondary text-xs">
-              Reintentar
+              {t("common.retry")}
             </button>
           </div>
         ) : conflicts.length === 0 ? (
           <div className="py-12 text-center space-y-2">
             <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto" />
-            <p className="text-sm font-medium">¡No hay conflictos pendientes!</p>
+            <p className="text-sm font-medium">{t("conflicts.none")}</p>
           </div>
         ) : (
           <>
@@ -204,7 +206,7 @@ export function ConflictResolverModal({
               {loadingPreview && (
                 <div className="py-10 flex items-center justify-center gap-2 text-xs text-black/60 dark:text-white/60">
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  Cargando comparación…
+                  {t("conflicts.loading_preview")}
                 </div>
               )}
 
@@ -215,7 +217,7 @@ export function ConflictResolverModal({
                     <div className="flex items-center justify-between gap-2">
                       <span className="flex items-center gap-2 text-xs font-semibold">
                         <HardDrive className="w-4 h-4 text-[#007AFF] shrink-0" />
-                        Versión principal (más reciente)
+                        {t("conflicts.main_version")}
                       </span>
                       {preview.local_exists && (
                         <button
@@ -223,7 +225,7 @@ export function ConflictResolverModal({
                           onClick={() => safeOpenFile(preview.conflict.local_path)}
                           className="text-[0.6875rem] text-[#007AFF] hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
                         >
-                          Abrir <ExternalLink className="w-3 h-3" />
+                          {t("common.open")} <ExternalLink className="w-3 h-3" />
                         </button>
                       )}
                     </div>
@@ -233,13 +235,13 @@ export function ConflictResolverModal({
                       </p>
                       {preview.local_exists ? (
                         <p>
-                          {formatBytes(preview.local_size)} · Editado{" "}
-                          {formatRelativeTime(preview.local_modified)}
+                          {formatBytes(preview.local_size)} ·{" "}
+                          {t("conflicts.edited", { time: formatRelativeTime(preview.local_modified, lang) })}
                         </p>
                       ) : (
                         <p className="text-amber-700 dark:text-amber-300 inline-flex items-center gap-1">
                           <AlertTriangle className="w-3 h-3" />
-                          Este archivo ya no existe en disco.
+                          {t("conflicts.missing_local")}
                         </p>
                       )}
                     </div>
@@ -249,9 +251,7 @@ export function ConflictResolverModal({
                       </pre>
                     ) : preview.local_exists ? (
                       <p className="text-[0.6875rem] text-black/60 dark:text-white/60 italic">
-                        {preview.is_image
-                          ? "Archivo de imagen: usá «Abrir» para compararlo visualmente."
-                          : "Sin vista previa de texto (archivo binario o mayor a 128 KB)."}
+                        {preview.is_image ? t("conflicts.image_hint") : t("conflicts.binary_hint")}
                       </p>
                     ) : null}
                   </div>
@@ -261,7 +261,7 @@ export function ConflictResolverModal({
                     <div className="flex items-center justify-between gap-2">
                       <span className="flex items-center gap-2 text-xs font-semibold">
                         <Cloud className="w-4 h-4 text-emerald-500 shrink-0" />
-                        Versión alternativa (en conflicto)
+                        {t("conflicts.alt_version")}
                       </span>
                       {preview.conflict_exists && (
                         <button
@@ -269,7 +269,7 @@ export function ConflictResolverModal({
                           onClick={() => safeOpenFile(preview.conflict.conflict_path)}
                           className="text-[0.6875rem] text-[#007AFF] hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
                         >
-                          Abrir <ExternalLink className="w-3 h-3" />
+                          {t("common.open")} <ExternalLink className="w-3 h-3" />
                         </button>
                       )}
                     </div>
@@ -279,13 +279,13 @@ export function ConflictResolverModal({
                       </p>
                       {preview.conflict_exists ? (
                         <p>
-                          {formatBytes(preview.conflict_size)} · Editado{" "}
-                          {formatRelativeTime(preview.conflict_modified)}
+                          {formatBytes(preview.conflict_size)} ·{" "}
+                          {t("conflicts.edited", { time: formatRelativeTime(preview.conflict_modified, lang) })}
                         </p>
                       ) : (
                         <p className="text-amber-700 dark:text-amber-300 inline-flex items-center gap-1">
                           <AlertTriangle className="w-3 h-3" />
-                          El archivo alternativo ya fue movido o borrado.
+                          {t("conflicts.missing_alt")}
                         </p>
                       )}
                     </div>
@@ -295,9 +295,7 @@ export function ConflictResolverModal({
                       </pre>
                     ) : preview.conflict_exists ? (
                       <p className="text-[0.6875rem] text-black/60 dark:text-white/60 italic">
-                        {preview.is_image
-                          ? "Archivo de imagen: usá «Abrir» para compararlo visualmente."
-                          : "Sin vista previa de texto (archivo binario o mayor a 128 KB)."}
+                        {preview.is_image ? t("conflicts.image_hint") : t("conflicts.binary_hint")}
                       </p>
                     ) : null}
                   </div>
@@ -317,7 +315,7 @@ export function ConflictResolverModal({
                 ) : (
                   <Copy className="w-4 h-4" />
                 )}
-                Conservar ambos
+                {t("conflicts.keep_both")}
               </button>
               <button
                 type="button"
@@ -330,7 +328,7 @@ export function ConflictResolverModal({
                 ) : (
                   <Cloud className="w-4 h-4 text-emerald-600" />
                 )}
-                Usar versión alternativa
+                {t("conflicts.use_alt")}
               </button>
               <button
                 type="button"
@@ -343,7 +341,7 @@ export function ConflictResolverModal({
                 ) : (
                   <HardDrive className="w-4 h-4" />
                 )}
-                Conservar versión principal
+                {t("conflicts.keep_main")}
               </button>
             </div>
           </>

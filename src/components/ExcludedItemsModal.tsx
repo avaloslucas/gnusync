@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import type { ExcludedItemInfo, SyncPair } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 interface ExcludedItemsModalProps {
   pair: SyncPair;
@@ -24,6 +25,7 @@ export function ExcludedItemsModal({
   onClose,
   onOpenEditExcludes,
 }: ExcludedItemsModalProps) {
+  const { t } = useI18n();
   const [items, setItems] = useState<ExcludedItemInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -39,7 +41,7 @@ export function ExcludedItemsModal({
         if (!cancelled) setItems(res);
       })
       .catch((e) => {
-        if (!cancelled) setError(`No se pudo listar los elementos omitidos: ${String(e)}`);
+        if (!cancelled) setError(t("excluded.load_error", { error: String(e) }));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -47,7 +49,7 @@ export function ExcludedItemsModal({
     return () => {
       cancelled = true;
     };
-  }, [pair.id]);
+  }, [pair.id, t]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -84,11 +86,11 @@ export function ExcludedItemsModal({
   const sourceLabel = (src: string) => {
     switch (src) {
       case "folder":
-        return "Regla de carpeta";
+        return t("excluded.source_folder");
       case "internal":
-        return "Protección GNUSync";
+        return t("excluded.source_internal");
       default:
-        return "Regla global";
+        return t("excluded.source_global");
     }
   };
 
@@ -96,14 +98,14 @@ export function ExcludedItemsModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`Elementos omitidos por reglas en ${pair.name}`}
+      aria-label={t("excluded.aria", { name: pair.name })}
       className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div className="icloud-card w-full max-w-2xl p-5 sm:p-6 gap-4 shadow-2xl max-h-[90vh] flex flex-col">
         <div className="flex items-start justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h3 className="text-base font-semibold truncate">
-              Omitidos por reglas · {pair.name}
+              {t("excluded.title", { name: pair.name })}
               {!loading ? ` (${items.length})` : ""}
             </h3>
             <p className="text-xs text-black/60 dark:text-white/60 mt-0.5 font-mono truncate select-text">
@@ -112,7 +114,7 @@ export function ExcludedItemsModal({
           </div>
           <button
             type="button"
-            aria-label="Cerrar"
+            aria-label={t("common.close")}
             onClick={onClose}
             className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
           >
@@ -123,10 +125,9 @@ export function ExcludedItemsModal({
         <div className="rounded-xl bg-[#007AFF]/[0.07] border border-[#007AFF]/20 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-black/75 dark:text-white/80 shrink-0">
           <Info className="w-4 h-4 text-[#007AFF] shrink-0 mt-0.5" />
           <span>
-            Estos elementos <strong>no son errores de subida</strong>: fueron excluidos
-            intencionalmente por tus reglas de exclusión o protección interna de GNUSync. Si
-            querés sincronizar alguno, ajustá las reglas en <em>Editar exclusiones</em> o en{" "}
-            <em>Ajustes</em>.
+            {t("excluded.info_1")} <strong>{t("excluded.info_strong")}</strong>
+            {t("excluded.info_2")} <em>{t("excluded.info_edit")}</em> {t("excluded.info_or")}{" "}
+            <em>{t("excluded.info_settings")}</em>.
           </span>
         </div>
 
@@ -137,13 +138,13 @@ export function ExcludedItemsModal({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Buscar archivo, carpeta o regla…"
+              placeholder={t("excluded.search_placeholder")}
               className="icloud-input pl-9 pr-8 text-xs"
             />
             {query && (
               <button
                 type="button"
-                aria-label="Limpiar búsqueda"
+                aria-label={t("excluded.clear_search_aria")}
                 onClick={() => setQuery("")}
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 text-black/50 dark:text-white/50 cursor-pointer"
               >
@@ -154,10 +155,10 @@ export function ExcludedItemsModal({
           <div className="flex flex-wrap gap-1">
             {(
               [
-                ["all", `Todos (${items.length})`],
-                ["folder", `Carpeta (${counts.pairCount})`],
-                ["global", `Globales (${counts.globalCount})`],
-                ["internal", `Internas (${counts.internalCount})`],
+                ["all", t("excluded.filter_all", { count: items.length })],
+                ["folder", t("excluded.filter_folder", { count: counts.pairCount })],
+                ["global", t("excluded.filter_global", { count: counts.globalCount })],
+                ["internal", t("excluded.filter_internal", { count: counts.internalCount })],
               ] as [SourceFilter, string][]
             ).map(([key, label]) => (
               <button
@@ -181,13 +182,13 @@ export function ExcludedItemsModal({
           {loading ? (
             <div className="py-12 flex items-center justify-center gap-2 text-xs text-black/60 dark:text-white/60">
               <Loader2 className="w-4 h-4 animate-spin" />
-              Analizando archivos y carpetas excluidas…
+              {t("excluded.loading")}
             </div>
           ) : error ? (
             <div className="p-4 text-xs text-red-700 dark:text-red-300 select-text">{error}</div>
           ) : filtered.length === 0 ? (
             <div className="py-10 text-center text-xs text-black/60 dark:text-white/60">
-              No hay elementos omitidos que coincidan con este filtro.
+              {t("excluded.empty")}
             </div>
           ) : (
             filtered.map((item) => (
@@ -221,11 +222,13 @@ export function ExcludedItemsModal({
 
         {!loading && !error && (items.length >= 500 || pair.skipped_excluded_count > items.length) && (
           <p className="text-[0.6875rem] text-black/60 dark:text-white/60 shrink-0">
-            Mostrando los primeros {items.length} elementos omitidos
-            {pair.skipped_excluded_count > items.length
-              ? ` (total aproximado detectado: ${pair.skipped_excluded_count})`
-              : ""}
-            .
+            {t("excluded.showing_first", {
+              shown: items.length,
+              extra:
+                pair.skipped_excluded_count > items.length
+                  ? t("excluded.showing_extra", { total: pair.skipped_excluded_count })
+                  : "",
+            })}
           </p>
         )}
 
@@ -239,10 +242,10 @@ export function ExcludedItemsModal({
             className="icloud-btn-secondary text-xs"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            Editar exclusiones de esta carpeta
+            {t("excluded.edit_folder_excludes")}
           </button>
           <button type="button" onClick={onClose} className="icloud-btn-primary text-xs">
-            Cerrar
+            {t("common.close")}
           </button>
         </div>
       </div>

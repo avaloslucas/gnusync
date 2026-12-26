@@ -6,6 +6,8 @@ export type SyncMode =
 
 export type ThemeMode = "system" | "light" | "dark";
 
+export type AppLanguage = "es" | "en";
+
 export type PairRuntimeStatus =
   | "idle"
   | "queued"
@@ -56,6 +58,7 @@ export interface SyncPair {
 export interface GlobalSettings {
   autostart: boolean;
   theme: ThemeMode;
+  language: AppLanguage;
   ui_scale: number;
   bandwidth_limit: string | null;
   drive_chunk_size: string;
@@ -264,6 +267,7 @@ export interface UpdateProgress {
 }
 
 export interface GlobalSyncSnapshot {
+  language?: AppLanguage;
   global_paused: boolean;
   paused_until: string | null;
   context_paused_reason: string | null;
@@ -352,32 +356,58 @@ export interface BootstrapPayload {
   gcloud: GcloudStatus;
 }
 
-export const SYNC_MODE_OPTIONS: ReadonlyArray<{
+export function getSyncModeOptions(lang: AppLanguage = "es"): ReadonlyArray<{
   mode: SyncMode;
   title: string;
   desc: string;
-}> = [
-  {
-    mode: "bidirectional",
-    title: "Bidireccional (Estilo iCloud)",
-    desc: "Cambios en PC y Drive se reflejan en ambos lados. Fusión inicial segura.",
-  },
-  {
-    mode: "upload_mirror",
-    title: "Local → Drive (Espejo)",
-    desc: "Drive replica exactamente tu carpeta local (borrados van a Papelera de Drive).",
-  },
-  {
-    mode: "upload_backup",
-    title: "Local → Drive (Solo respaldo)",
-    desc: "Sube nuevos y editados; nunca borra archivos en Drive.",
-  },
-  {
-    mode: "download_mirror",
-    title: "Drive → Local (Espejo)",
-    desc: "Mantiene tu PC como copia exacta de Google Drive.",
-  },
-];
+}> {
+  if (lang === "en") {
+    return [
+      {
+        mode: "bidirectional",
+        title: "Bidirectional (iCloud-style)",
+        desc: "Changes on PC and Drive mirror both ways. Safe initial merge.",
+      },
+      {
+        mode: "upload_mirror",
+        title: "Local → Drive (Mirror)",
+        desc: "Drive matches your local folder exactly (deletions go to Drive Trash).",
+      },
+      {
+        mode: "upload_backup",
+        title: "Local → Drive (Backup only)",
+        desc: "Uploads new and modified files; never deletes files in Drive.",
+      },
+      {
+        mode: "download_mirror",
+        title: "Drive → Local (Mirror)",
+        desc: "Keeps your PC as an exact copy of Google Drive.",
+      },
+    ];
+  }
+  return [
+    {
+      mode: "bidirectional",
+      title: "Bidireccional (Estilo iCloud)",
+      desc: "Cambios en PC y Drive se reflejan en ambos lados. Fusión inicial segura.",
+    },
+    {
+      mode: "upload_mirror",
+      title: "Local → Drive (Espejo)",
+      desc: "Drive replica exactamente tu carpeta local (borrados van a Papelera de Drive).",
+    },
+    {
+      mode: "upload_backup",
+      title: "Local → Drive (Solo respaldo)",
+      desc: "Sube nuevos y editados; nunca borra archivos en Drive.",
+    },
+    {
+      mode: "download_mirror",
+      title: "Drive → Local (Espejo)",
+      desc: "Mantiene tu PC como copia exacta de Google Drive.",
+    },
+  ];
+}
 
 export function formatBytes(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return "0 B";
@@ -404,11 +434,24 @@ export function formatEta(seconds: number | null | undefined): string | null {
   return remM > 0 ? `${h} h ${remM} m` : `${h} h`;
 }
 
-export function formatRelativeTime(iso: string | null | undefined): string {
-  if (!iso) return "Nunca";
+export function formatRelativeTime(
+  iso: string | null | undefined,
+  lang: AppLanguage = "es"
+): string {
+  if (!iso) return lang === "en" ? "Never" : "Nunca";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "—";
   const diffSec = Math.floor((Date.now() - date.getTime()) / 1000);
+  if (lang === "en") {
+    if (diffSec < 10) return "just now";
+    if (diffSec < 60) return `${diffSec}s ago`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}h ago`;
+    const diffDays = Math.floor(diffHr / 24);
+    return `${diffDays}d ago`;
+  }
   if (diffSec < 10) return "ahora mismo";
   if (diffSec < 60) return `hace ${diffSec} s`;
   const diffMin = Math.floor(diffSec / 60);
@@ -419,17 +462,33 @@ export function formatRelativeTime(iso: string | null | undefined): string {
   return `hace ${diffDays} d`;
 }
 
-export function formatCountdown(isoUntil: string | null | undefined): string | null {
+export function formatCountdown(
+  isoUntil: string | null | undefined,
+  lang: AppLanguage = "es"
+): string | null {
   if (!isoUntil) return null;
   const target = new Date(isoUntil).getTime();
   const diffMin = Math.max(1, Math.ceil((target - Date.now()) / 60000));
-  if (diffMin < 60) return `reanuda en ${diffMin} min`;
+  const prefix = lang === "en" ? "resumes in" : "reanuda en";
+  if (diffMin < 60) return `${prefix} ${diffMin} min`;
   const hrs = Math.floor(diffMin / 60);
   const mins = diffMin % 60;
-  return mins > 0 ? `reanuda en ${hrs} h ${mins} min` : `reanuda en ${hrs} h`;
+  return mins > 0 ? `${prefix} ${hrs} h ${mins} min` : `${prefix} ${hrs} h`;
 }
 
-export function syncModeLabel(mode: SyncMode): string {
+export function syncModeLabel(mode: SyncMode, lang: AppLanguage = "es"): string {
+  if (lang === "en") {
+    switch (mode) {
+      case "bidirectional":
+        return "Bidirectional";
+      case "upload_mirror":
+        return "Local → Drive (Mirror)";
+      case "upload_backup":
+        return "Local → Drive (Backup)";
+      case "download_mirror":
+        return "Drive → Local (Mirror)";
+    }
+  }
   switch (mode) {
     case "bidirectional":
       return "Bidireccional";

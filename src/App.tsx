@@ -3,9 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle, Download, Loader2, RefreshCw, Sparkles, X } from "lucide-react";
 import { useGNUSync, type ToastItem } from "./hooks/useSyncEvents";
 import { useUiScale } from "./hooks/useUiScale";
+import { useI18n } from "./i18n";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { FoldersView } from "./components/FoldersView";
-import type { PauseDurationOption, UpdateInfo } from "./types/gnusync";
+import type { AppLanguage, PauseDurationOption, UpdateInfo } from "./types/gnusync";
 
 // Carga diferida de vistas secundarias y modales para mantener bajo el uso de RAM en WebKitGTK
 const OnboardingView = lazy(() =>
@@ -38,15 +39,17 @@ const UpdateModal = lazy(() =>
 );
 
 function ViewFallback() {
+  const { t } = useI18n();
   return (
     <div className="h-full flex items-center justify-center gap-2 text-xs text-black/55 dark:text-white/55">
       <Loader2 className="w-4 h-4 animate-spin text-[#007AFF]" />
-      Cargando…
+      {t("common.loading")}
     </div>
   );
 }
 
 export default function App() {
+  const { t, setLangLocal } = useI18n();
   const {
     bootstrap,
     bootstrapError,
@@ -79,22 +82,41 @@ export default function App() {
     settingsDirtyRef.current = dirty;
   }, []);
 
-  const handleSelectTab = useCallback((nextTab: NavTab) => {
-    setActiveTab((prev) => {
-      if (prev === nextTab) return prev;
-      if (
-        prev === "settings" &&
-        settingsDirtyRef.current &&
-        !window.confirm("Tenés cambios sin guardar en Ajustes. ¿Salir y descartar los cambios?")
-      ) {
-        return prev;
+  const handleSelectTab = useCallback(
+    (nextTab: NavTab) => {
+      setActiveTab((prev) => {
+        if (prev === nextTab) return prev;
+        if (
+          prev === "settings" &&
+          settingsDirtyRef.current &&
+          !window.confirm(t("app.unsaved_settings_confirm"))
+        ) {
+          return prev;
+        }
+        if (prev === "settings") {
+          settingsDirtyRef.current = false;
+        }
+        return nextTab;
+      });
+    },
+    [t]
+  );
+
+  const handleChangeLanguage = useCallback(
+    async (nextLang: AppLanguage) => {
+      const prevLang = bootstrap?.config.settings.language ?? "es";
+      setLangLocal(nextLang);
+      patchLocalSettings({ language: nextLang });
+      try {
+        await invoke<AppLanguage>("set_language", { language: nextLang });
+      } catch (e) {
+        setLangLocal(prevLang);
+        patchLocalSettings({ language: prevLang });
+        showToast("error", t("settings.language_error", { error: String(e) }));
       }
-      if (prev === "settings") {
-        settingsDirtyRef.current = false;
-      }
-      return nextTab;
-    });
-  }, []);
+    },
+    [bootstrap?.config.settings.language, patchLocalSettings, setLangLocal, showToast, t]
+  );
 
   const checkForUpdates = useCallback(
     async (silent = true) => {
@@ -109,17 +131,17 @@ export default function App() {
             setShowUpdateModal(true);
           }
         } else if (!silent) {
-          showToast("success", `Ya tenés la última versión instalada (v${info.current_version}).`);
+          showToast("success", t("app.update_latest_installed", { version: info.current_version }));
         }
       } catch (e) {
         if (!silent) {
-          showToast("error", `No se pudo comprobar actualizaciones: ${String(e)}`);
+          showToast("error", t("app.update_check_error", { error: String(e) }));
         }
       } finally {
         setCheckingUpdates(false);
       }
     },
-    [showToast]
+    [showToast, t]
   );
 
   // Chequeo automático en segundo plano al abrir la app (3 s) y cada 6 horas si sigue abierta en tray
@@ -182,10 +204,10 @@ export default function App() {
       try {
         await invoke("pause_all_sync", { duration });
       } catch (e) {
-        showToast("error", `No se pudo pausar la sincronización: ${String(e)}`);
+        showToast("error", t("app.pause_error", { error: String(e) }));
       }
     },
-    [showToast]
+    [showToast, t]
   );
 
   const hasContextPause = Boolean(snapshot?.context_paused_reason);
@@ -193,31 +215,31 @@ export default function App() {
     try {
       if (hasContextPause) {
         await invoke("override_context_pause_now");
-        showToast("info", "Sincronización forzada activada para esta sesión.");
+        showToast("info", t("app.resume_forced_toast"));
       } else {
         await invoke("resume_all_sync");
       }
     } catch (e) {
-      showToast("error", `No se pudo reanudar la sincronización: ${String(e)}`);
+      showToast("error", t("app.resume_error", { error: String(e) }));
     }
-  }, [hasContextPause, showToast]);
+  }, [hasContextPause, showToast, t]);
 
   const handleSyncAll = useCallback(async () => {
     if (isPaused) {
-      showToast("warn", "La sincronización está en pausa. Reanudala primero para sincronizar.");
+      showToast("warn", t("app.sync_paused_warn"));
       return;
     }
     if (activePairsCount === 0) {
-      showToast("info", "No hay carpetas activas para sincronizar.");
+      showToast("info", t("app.no_active_folders_info"));
       return;
     }
     try {
       await invoke("sync_all_now");
-      showToast("info", "Sincronización iniciada en todas las carpetas activas.");
+      showToast("info", t("app.sync_all_started"));
     } catch (e) {
-      showToast("error", `No se pudo iniciar la sincronización: ${String(e)}`);
+      showToast("error", t("app.sync_start_error", { error: String(e) }));
     }
-  }, [isPaused, activePairsCount, showToast]);
+  }, [isPaused, activePairsCount, showToast, t]);
 
   const handleOpenUpdate = useCallback(() => {
     setAutoStartUpdate(false);
@@ -259,7 +281,7 @@ export default function App() {
       <>
         <div className="h-screen flex items-center justify-center gap-2.5 text-sm text-black/60 dark:text-white/60">
           <Loader2 className="w-5 h-5 animate-spin text-[#007AFF]" />
-          Iniciando GNUSync…
+          {t("app.starting")}
         </div>
         <ScaleHud visible={scaleHudVisible} scale={uiScale} />
       </>
@@ -275,14 +297,14 @@ export default function App() {
               <AlertTriangle className="w-6 h-6" />
             </div>
             <div className="space-y-1.5">
-              <h2 className="text-base font-semibold">No se pudo iniciar GNUSync</h2>
+              <h2 className="text-base font-semibold">{t("app.start_error_title")}</h2>
               <p className="text-xs text-black/65 dark:text-white/65 select-text break-words">
-                {bootstrapError ?? "Error desconocido al cargar el estado inicial."}
+                {bootstrapError ?? t("app.start_error_unknown")}
               </p>
             </div>
             <button type="button" onClick={() => refreshBootstrap(true)} className="icloud-btn-primary">
               <RefreshCw className="w-4 h-4" />
-              Reintentar
+              {t("common.retry")}
             </button>
           </div>
         </div>
@@ -311,6 +333,7 @@ export default function App() {
             detectedJson={detectedOAuthJson}
             onClearDetectedJson={clearDetectedOAuthJson}
             onConnected={() => refreshBootstrap(true)}
+            onChangeLanguage={handleChangeLanguage}
             showToast={showToast}
           />
         </Suspense>
@@ -350,10 +373,10 @@ export default function App() {
             <div className="flex items-center gap-2 min-w-0">
               <Sparkles className="w-4 h-4 text-[#007AFF] shrink-0" />
               <span className="truncate">
-                Hay una nueva actualización disponible:{" "}
+                {t("app.update_banner_prefix")}{" "}
                 <strong className="font-semibold">GNUSync v{updateInfo.latest_version}</strong>{" "}
                 <span className="text-black/60 dark:text-white/60">
-                  (actual: v{updateInfo.current_version})
+                  {t("app.update_banner_current", { version: updateInfo.current_version })}
                 </span>
               </span>
             </div>
@@ -369,14 +392,14 @@ export default function App() {
                     className="icloud-btn-primary text-xs py-1 px-3"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    Actualizar ahora
+                    {t("app.update_now")}
                   </button>
                   <button
                     type="button"
                     onClick={handleOpenUpdate}
                     className="icloud-btn-secondary text-xs py-1 px-2.5"
                   >
-                    Ver notas
+                    {t("app.view_notes")}
                   </button>
                 </>
               ) : (
@@ -386,12 +409,12 @@ export default function App() {
                   className="icloud-btn-primary text-xs py-1 px-3"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Ver detalles
+                  {t("app.view_details")}
                 </button>
               )}
               <button
                 type="button"
-                aria-label="Ocultar aviso de actualización"
+                aria-label={t("app.dismiss_update_aria")}
                 onClick={() => setUpdateBannerDismissed(true)}
                 className="p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
               >
@@ -439,6 +462,7 @@ export default function App() {
                 onDirtyChange={handleSettingsDirtyChange}
                 onSaved={() => refreshBootstrap(false)}
                 onPatchLocalSettings={patchLocalSettings}
+                onChangeLanguage={handleChangeLanguage}
                 onOpenOAuthUpgrade={handleOpenOAuthModal}
                 onDisconnected={() => refreshBootstrap(true)}
                 updateInfo={updateInfo}
@@ -510,15 +534,16 @@ export default function App() {
 }
 
 function ScaleHud({ visible, scale }: { visible: boolean; scale: number }) {
+  const { t } = useI18n();
   if (!visible) return null;
   return (
     <div
       aria-live="polite"
       className="pointer-events-none fixed top-4 left-1/2 -translate-x-1/2 z-[70] px-3.5 py-2 rounded-2xl text-xs font-medium bg-[#1D1D1F]/92 dark:bg-[#F5F5F7]/95 text-white dark:text-[#1D1D1F] shadow-xl backdrop-blur-md flex items-center gap-2"
     >
-      <span>Tamaño de texto: {scale}%</span>
+      <span>{t("app.scale_hud", { scale })}</span>
       {scale !== 100 && (
-        <span className="opacity-70 text-[0.6875rem]">· Ctrl+0 para restablecer</span>
+        <span className="opacity-70 text-[0.6875rem]">{t("app.scale_hud_reset")}</span>
       )}
     </div>
   );
@@ -531,6 +556,7 @@ function ToastStack({
   toasts: ToastItem[];
   onDismiss: (id: number) => void;
 }) {
+  const { t } = useI18n();
   if (toasts.length === 0) return null;
   return (
     <div className="fixed bottom-5 right-5 z-[60] flex flex-col items-end gap-2 max-w-md pointer-events-none">
@@ -553,7 +579,7 @@ function ToastStack({
             <button
               type="button"
               onClick={() => onDismiss(toast.id)}
-              aria-label="Cerrar notificación"
+              aria-label={t("app.dismiss_toast_aria")}
               className="opacity-80 hover:opacity-100 p-0.5 rounded cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
             >
               <X className="w-3.5 h-3.5" />

@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import type { PendingSafetyApproval } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 interface SafetyApprovalModalProps {
   approval: PendingSafetyApproval;
@@ -25,6 +26,7 @@ export function SafetyApprovalModal({
   onResolved,
   showToast,
 }: SafetyApprovalModalProps) {
+  const { t } = useI18n();
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -63,7 +65,7 @@ export function SafetyApprovalModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`Escudo Anti-Borrado ${approval.pair_name}`}
+      aria-label={t("safety.aria", { name: approval.pair_name })}
       className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div className="icloud-card w-full max-w-xl p-5 sm:p-6 gap-4 shadow-2xl max-h-[90vh] flex flex-col">
@@ -75,11 +77,15 @@ export function SafetyApprovalModal({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-base font-semibold truncate">
-                  Escudo Anti-Borrado · {approval.pair_name}
+                  {t("safety.title", { name: approval.pair_name })}
                 </h3>
                 {!isCircuitBreaker && approval.delete_count > 0 && (
                   <span className="px-2 py-0.5 rounded-full text-[0.6875rem] font-semibold bg-red-500/12 text-red-700 dark:text-red-300">
-                    {approval.delete_count} de {approval.total_known_files} ({approval.delete_percent.toFixed(1)}%)
+                    {t("safety.count_badge", {
+                      count: approval.delete_count,
+                      total: approval.total_known_files,
+                      pct: approval.delete_percent.toFixed(1),
+                    })}
                   </span>
                 )}
               </div>
@@ -91,7 +97,7 @@ export function SafetyApprovalModal({
           <button
             type="button"
             disabled={busyAction !== null}
-            aria-label="Cerrar"
+            aria-label={t("common.close")}
             onClick={onClose}
             className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer disabled:opacity-40 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
           >
@@ -104,7 +110,7 @@ export function SafetyApprovalModal({
           <div className="min-h-[120px] max-h-[38vh] overflow-y-auto rounded-xl border border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.03] divide-y divide-black/[0.05] dark:divide-white/[0.06]">
             {approval.deletes.length === 0 ? (
               <div className="p-4 text-xs text-black/65 dark:text-white/65">
-                La carpeta fue bloqueada preventivamente antes de borrar archivos.
+                {t("safety.empty_list")}
               </div>
             ) : (
               <>
@@ -114,20 +120,20 @@ export function SafetyApprovalModal({
                     className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
                   >
                     <span className="font-mono truncate select-text" title={d.path}>
-                      {d.path || "(archivo sin ruta)"}
+                      {d.path || t("safety.no_path")}
                     </span>
                     <span className="px-2 py-0.5 rounded-md text-[0.625rem] font-medium bg-red-500/12 text-red-700 dark:text-red-300 shrink-0">
                       {d.side === "local"
-                        ? "Borrar en PC"
+                        ? t("safety.side_local")
                         : d.side === "remote"
-                        ? "Papelera Drive"
-                        : "Eliminar"}
+                        ? t("safety.side_remote")
+                        : t("safety.side_unknown")}
                     </span>
                   </div>
                 ))}
                 {approval.deletes.length > 150 && (
                   <div className="px-3.5 py-2 text-[0.6875rem] text-black/60 dark:text-white/60 text-center">
-                    …y {approval.deletes.length - 150} archivo(s) más
+                    {t("safety.more_files", { count: approval.deletes.length - 150 })}
                   </div>
                 )}
               </>
@@ -135,9 +141,7 @@ export function SafetyApprovalModal({
           </div>
 
           <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
-            {isCircuitBreaker
-              ? "Verificación preventiva de seguridad: comprobá que el disco o carpeta estén disponibles antes de reanudar, o elegí Fusionar sin borrar nada."
-              : "Verificación de seguridad antes de borrar: si elegís Aprobar esta vez, GNUSync volverá a comprobar que no hayan aparecido borrados adicionales antes de ejecutar."}
+            {isCircuitBreaker ? t("safety.cb_note") : t("safety.delete_note")}
           </p>
 
           {error && (
@@ -151,13 +155,7 @@ export function SafetyApprovalModal({
           <button
             type="button"
             disabled={busyAction !== null}
-            onClick={() =>
-              runAction(
-                "cancel_safety_block",
-                "cancel",
-                "Sincronización cancelada y carpeta pausada por seguridad."
-              )
-            }
+            onClick={() => runAction("cancel_safety_block", "cancel", t("safety.cancel_toast"))}
             className="icloud-btn-secondary"
           >
             {busyAction === "cancel" ? (
@@ -165,19 +163,13 @@ export function SafetyApprovalModal({
             ) : (
               <Pause className="w-4 h-4" />
             )}
-            Cancelar y pausar
+            {t("safety.cancel_btn")}
           </button>
 
           <button
             type="button"
             disabled={busyAction !== null}
-            onClick={() =>
-              runAction(
-                "safe_merge_safety_block",
-                "merge",
-                "Ejecutando fusión segura sin borrar ningún archivo."
-              )
-            }
+            onClick={() => runAction("safe_merge_safety_block", "merge", t("safety.merge_toast"))}
             className="icloud-btn-primary"
           >
             {busyAction === "merge" ? (
@@ -185,7 +177,7 @@ export function SafetyApprovalModal({
             ) : (
               <GitMerge className="w-4 h-4" />
             )}
-            Fusionar sin borrar nada
+            {t("safety.merge_btn")}
           </button>
 
           {isCircuitBreaker ? (
@@ -194,12 +186,9 @@ export function SafetyApprovalModal({
                 type="button"
                 disabled={busyAction !== null}
                 onClick={() =>
-                  runAction(
-                    "recheck_safety_block",
-                    "recheck",
-                    "Re-verificando estado de la carpeta…",
-                    { acceptMountChange: false }
-                  )
+                  runAction("recheck_safety_block", "recheck", t("safety.recheck_toast"), {
+                    acceptMountChange: false,
+                  })
                 }
                 className="icloud-btn-secondary"
               >
@@ -208,7 +197,7 @@ export function SafetyApprovalModal({
                 ) : (
                   <RefreshCw className="w-4 h-4" />
                 )}
-                Re-verificar ahora
+                {t("safety.recheck_btn")}
               </button>
 
               {isMountChange && (
@@ -219,7 +208,7 @@ export function SafetyApprovalModal({
                     runAction(
                       "recheck_safety_block",
                       "accept-mount",
-                      "Nuevo disco/montaje aceptado. Verificando carpeta…",
+                      t("safety.accept_mount_toast"),
                       { acceptMountChange: true }
                     )
                   }
@@ -230,7 +219,7 @@ export function SafetyApprovalModal({
                   ) : (
                     <HardDrive className="w-4 h-4" />
                   )}
-                  Aceptar disco actual
+                  {t("safety.accept_mount_btn")}
                 </button>
               )}
             </>
@@ -239,11 +228,7 @@ export function SafetyApprovalModal({
               type="button"
               disabled={busyAction !== null}
               onClick={() =>
-                runAction(
-                  "approve_safety_block",
-                  "approve",
-                  "Borrados aprobados y verificados (anti-TOCTOU)."
-                )
+                runAction("approve_safety_block", "approve", t("safety.approve_toast"))
               }
               className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium bg-red-600 hover:bg-red-700 text-white transition cursor-pointer disabled:opacity-50"
             >
@@ -252,7 +237,7 @@ export function SafetyApprovalModal({
               ) : (
                 <Trash2 className="w-4 h-4" />
               )}
-              Aprobar esta vez ({approval.delete_count})
+              {t("safety.approve_btn", { count: approval.delete_count })}
             </button>
           )}
         </div>

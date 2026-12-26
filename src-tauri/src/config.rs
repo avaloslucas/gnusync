@@ -43,6 +43,19 @@ impl Default for ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppLanguage {
+    Es,
+    En,
+}
+
+impl Default for AppLanguage {
+    fn default() -> Self {
+        Self::Es
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountConfig {
     pub remote_name: String,
@@ -125,6 +138,8 @@ pub struct GlobalSettings {
     pub autostart: bool,
     #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub language: AppLanguage,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: u16,
     pub bandwidth_limit: Option<String>,
@@ -212,6 +227,7 @@ impl Default for GlobalSettings {
         Self {
             autostart: true,
             theme: ThemeMode::System,
+            language: AppLanguage::Es,
             ui_scale: UI_SCALE_DEFAULT,
             bandwidth_limit: None,
             drive_chunk_size: default_chunk_size(),

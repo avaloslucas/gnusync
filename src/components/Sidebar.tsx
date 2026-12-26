@@ -24,6 +24,7 @@ import type {
   PauseDurationOption,
 } from "../types/gnusync";
 import { formatBytes, formatCountdown } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 export type NavTab = "folders" | "activity" | "settings";
 
@@ -62,6 +63,7 @@ export const Sidebar = memo(function Sidebar({
   onOpenOAuthUpgrade,
   onStatusClick,
 }: SidebarProps) {
+  const { lang, t } = useI18n();
   const [pauseMenuOpen, setPauseMenuOpen] = useState(false);
   const [, setClockTick] = useState(0);
   const pauseMenuRef = useRef<HTMLDivElement>(null);
@@ -152,7 +154,7 @@ export const Sidebar = memo(function Sidebar({
   const usedPct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
   const trashedPct = total > 0 ? Math.min(100 - usedPct, (trashed / total) * 100) : 0;
 
-  const countdown = formatCountdown(snapshot.paused_until);
+  const countdown = formatCountdown(snapshot.paused_until, lang);
   const hasCriticalStatus =
     snapshot.auth_expired ||
     errorCount > 0 ||
@@ -174,9 +176,9 @@ export const Sidebar = memo(function Sidebar({
               </h1>
               <p
                 className="text-[0.6875rem] text-black/60 dark:text-white/60 truncate"
-                title={profile?.email ?? account.email ?? "Google Drive conectado"}
+                title={profile?.email ?? account.email ?? t("sidebar.connected_fallback")}
               >
-                {profile?.email ?? account.email ?? "Google Drive conectado"}
+                {profile?.email ?? account.email ?? t("sidebar.connected_fallback")}
               </p>
             </div>
           </div>
@@ -185,17 +187,17 @@ export const Sidebar = memo(function Sidebar({
           {account.using_custom_oauth ? (
             <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[0.6875rem] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 max-w-full">
               <Zap className="w-3 h-3 shrink-0" />
-              <span className="truncate">API Propia · Velocidad completa</span>
+              <span className="truncate">{t("sidebar.own_api_badge")}</span>
             </div>
           ) : (
             <button
               type="button"
               onClick={onOpenOAuthUpgrade}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[0.6875rem] font-medium bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25 hover:bg-amber-500/20 transition cursor-pointer max-w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
-              title="Configurá tus credenciales de Google Cloud para eliminar límites de velocidad"
+              title={t("sidebar.shared_key_tooltip")}
             >
               <AlertTriangle className="w-3 h-3 shrink-0" />
-              <span className="truncate">Clave compartida · Mejorar</span>
+              <span className="truncate">{t("sidebar.shared_key_badge")}</span>
             </button>
           )}
         </div>
@@ -203,7 +205,7 @@ export const Sidebar = memo(function Sidebar({
         {/* Barra de almacenamiento estilo iCloud */}
         <div className="rounded-2xl bg-white/75 dark:bg-white/[0.05] border border-black/[0.06] dark:border-white/[0.07] p-3">
           <div className="flex items-center justify-between text-[0.6875rem] font-medium mb-2">
-            <span className="text-black/75 dark:text-white/80">Almacenamiento Drive</span>
+            <span className="text-black/75 dark:text-white/80">{t("sidebar.drive_storage")}</span>
             {total > 0 ? (
               <span className="text-black/60 dark:text-white/60">{usedPct.toFixed(0)}%</span>
             ) : (
@@ -214,7 +216,14 @@ export const Sidebar = memo(function Sidebar({
             className="h-2 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden flex"
             title={
               total > 0
-                ? `Usado: ${formatBytes(used)}${trashed > 0 ? ` · Papelera Drive: ${formatBytes(trashed)}` : ""} de ${formatBytes(total)}`
+                ? t("sidebar.storage_tooltip", {
+                    used: formatBytes(used),
+                    trashed:
+                      trashed > 0
+                        ? t("sidebar.storage_tooltip_trashed", { trashed: formatBytes(trashed) })
+                        : "",
+                    total: formatBytes(total),
+                  })
                 : undefined
             }
           >
@@ -226,17 +235,20 @@ export const Sidebar = memo(function Sidebar({
               <div
                 className="h-full bg-amber-400 transition-all duration-500"
                 style={{ width: `${trashedPct}%` }}
-                title={`Papelera de Drive: ${formatBytes(trashed)}`}
+                title={t("sidebar.drive_trash_tooltip", { trashed: formatBytes(trashed) })}
               />
             )}
           </div>
           <div className="flex items-center justify-between gap-2 text-[0.6875rem] text-black/60 dark:text-white/60 mt-1.5">
             <span className="truncate">
               {total > 0
-                ? `${formatBytes(used)} de ${formatBytes(total)} usados`
+                ? t("sidebar.storage_used_of", {
+                    used: formatBytes(used),
+                    total: formatBytes(total),
+                  })
                 : profileError
-                ? "Cuota no disponible"
-                : "Consultando cuota…"}
+                ? t("sidebar.quota_unavailable")
+                : t("sidebar.quota_loading")}
             </span>
             {profileError && total === 0 && (
               <button
@@ -244,19 +256,19 @@ export const Sidebar = memo(function Sidebar({
                 onClick={onRetryProfile}
                 className="text-[#007AFF] hover:underline font-medium cursor-pointer shrink-0"
               >
-                Reintentar
+                {t("common.retry")}
               </button>
             )}
           </div>
         </div>
 
         {/* Navegación */}
-        <nav className="space-y-1" aria-label="Navegación principal">
+        <nav className="space-y-1" aria-label={t("sidebar.nav_aria")}>
           <NavButton
             active={activeTab === "folders"}
             onClick={() => onSelectTab("folders")}
             icon={<FolderSync className="w-4 h-4" />}
-            label="Carpetas"
+            label={t("sidebar.nav_folders")}
             badge={attentionCount > 0 ? attentionCount : undefined}
             badgeTone={errorCount > 0 || snapshot.auth_expired ? "red" : "amber"}
           />
@@ -264,7 +276,7 @@ export const Sidebar = memo(function Sidebar({
             active={activeTab === "activity"}
             onClick={() => onSelectTab("activity")}
             icon={<Activity className="w-4 h-4" />}
-            label="Actividad y Papelera"
+            label={t("sidebar.nav_activity")}
             badge={syncingCount > 0 ? syncingCount : undefined}
             badgeTone="blue"
           />
@@ -272,7 +284,7 @@ export const Sidebar = memo(function Sidebar({
             active={activeTab === "settings"}
             onClick={() => onSelectTab("settings")}
             icon={<Settings className="w-4 h-4" />}
-            label="Ajustes"
+            label={t("sidebar.nav_settings")}
           />
         </nav>
       </div>
@@ -287,7 +299,7 @@ export const Sidebar = memo(function Sidebar({
           >
             <span className="inline-flex items-center gap-1.5 truncate">
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              Actualizar a v{updateAvailableVersion}
+              {t("sidebar.update_to", { version: updateAvailableVersion })}
             </span>
           </button>
         )}
@@ -297,7 +309,7 @@ export const Sidebar = memo(function Sidebar({
           disabled={!hasCriticalStatus}
           title={
             snapshot.context_paused_reason ??
-            (hasCriticalStatus ? "Clic para revisar y resolver" : undefined)
+            (hasCriticalStatus ? t("sidebar.status_click_hint") : undefined)
           }
           className={`w-full flex items-center gap-2 px-1.5 py-1 rounded-lg text-xs text-left transition ${
             hasCriticalStatus
@@ -309,63 +321,67 @@ export const Sidebar = memo(function Sidebar({
             <>
               <AlertTriangle className="w-3.5 h-3.5 text-red-500 shrink-0" />
               <span className="font-medium text-red-600 dark:text-red-400 truncate">
-                Sesión expirada · Reconectar
+                {t("sidebar.status_auth_expired")}
               </span>
             </>
           ) : errorCount > 0 ? (
             <>
               <AlertTriangle className="w-3.5 h-3.5 text-red-500 shrink-0" />
               <span className="font-medium text-red-600 dark:text-red-400 truncate">
-                {errorCount === 1 ? "1 carpeta con error" : `${errorCount} carpetas con error`}
+                {errorCount === 1
+                  ? t("sidebar.status_errors_one")
+                  : t("sidebar.status_errors_many", { count: errorCount })}
               </span>
             </>
           ) : approvalCount > 0 ? (
             <>
               <ShieldAlert className="w-3.5 h-3.5 text-amber-500 shrink-0" />
               <span className="font-medium text-amber-700 dark:text-amber-300 truncate">
-                Revisión de seguridad ({approvalCount})
+                {t("sidebar.status_approval", { count: approvalCount })}
               </span>
             </>
           ) : snapshot.unresolved_conflicts > 0 ? (
             <>
               <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
               <span className="font-medium text-amber-700 dark:text-amber-300 truncate">
-                {snapshot.unresolved_conflicts} conflicto(s) pendiente(s)
+                {t("sidebar.status_conflicts", { count: snapshot.unresolved_conflicts })}
               </span>
             </>
           ) : syncingCount > 0 ? (
             <>
               <RefreshCw className="w-3.5 h-3.5 text-[#007AFF] animate-spin shrink-0" />
               <span className="font-medium text-[#007AFF] truncate">
-                Sincronizando {syncingCount}…
+                {t("sidebar.status_syncing", { count: syncingCount })}
               </span>
             </>
           ) : offlineCount > 0 ? (
             <>
               <CloudOff className="w-3.5 h-3.5 text-black/60 dark:text-white/60 shrink-0" />
               <span className="text-black/70 dark:text-white/70 truncate">
-                Sin conexión a Drive
+                {t("sidebar.status_offline")}
               </span>
             </>
           ) : isContextPaused && !snapshot.global_paused ? (
             <>
               <WifiOff className="w-3.5 h-3.5 text-blue-500 shrink-0" />
               <span className="text-black/70 dark:text-white/70 truncate">
-                Pausa inteligente
+                {t("sidebar.status_smart_pause")}
               </span>
             </>
           ) : isPaused ? (
             <>
               <Pause className="w-3.5 h-3.5 text-amber-500 shrink-0" />
               <span className="text-black/70 dark:text-white/70 truncate">
-                {countdown ? `Pausado · ${countdown}` : "Sincronización pausada"}
+                {countdown
+                  ? t("sidebar.status_paused_countdown", { countdown })
+                  : t("sidebar.status_paused")}
               </span>
             </>
           ) : (
             <>
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
               <span className="text-black/70 dark:text-white/70 truncate">
-                Todo al día
+                {t("sidebar.status_up_to_date")}
               </span>
             </>
           )}
@@ -379,14 +395,14 @@ export const Sidebar = memo(function Sidebar({
             className="icloud-btn-secondary flex-1 py-1.5 text-xs"
             title={
               isPaused
-                ? "Reanudá la sincronización para poder sincronizar"
+                ? t("sidebar.sync_disabled_paused")
                 : !hasActivePairs
-                ? "No hay carpetas activas para sincronizar"
-                : "Sincronizar todas las carpetas activas ahora"
+                ? t("sidebar.sync_disabled_empty")
+                : t("sidebar.sync_all_title")
             }
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            Sincronizar
+            {t("sidebar.sync_btn")}
           </button>
 
           {isPaused ? (
@@ -396,13 +412,13 @@ export const Sidebar = memo(function Sidebar({
               className="icloud-btn-primary py-1.5 px-3 text-xs"
               aria-label={
                 isContextPaused && !snapshot.global_paused
-                  ? "Sincronizar igual ahora"
-                  : "Reanudar sincronización"
+                  ? t("sidebar.resume_override_aria")
+                  : t("sidebar.resume_aria")
               }
               title={
                 isContextPaused && !snapshot.global_paused
-                  ? "Sincronizar igual ahora (ignorar pausa inteligente)"
-                  : "Reanudar sincronización"
+                  ? t("sidebar.resume_override_title")
+                  : t("sidebar.resume_aria")
               }
             >
               <Play className="w-3.5 h-3.5" />
@@ -414,9 +430,9 @@ export const Sidebar = memo(function Sidebar({
                 onClick={() => setPauseMenuOpen((v) => !v)}
                 aria-haspopup="menu"
                 aria-expanded={pauseMenuOpen}
-                aria-label="Pausar con temporizador"
+                aria-label={t("sidebar.pause_timer_aria")}
                 className="icloud-btn-secondary py-1.5 px-2.5 text-xs"
-                title="Pausar con temporizador"
+                title={t("sidebar.pause_timer_aria")}
               >
                 <Pause className="w-3.5 h-3.5" />
                 <ChevronDown className="w-3 h-3 opacity-60" />
@@ -429,10 +445,10 @@ export const Sidebar = memo(function Sidebar({
                 >
                   {(
                     [
-                      ["minutes30", "Pausar 30 minutos"],
-                      ["hour1", "Pausar 1 hora"],
-                      ["until_tomorrow", "Hasta mañana (8:00)"],
-                      ["indefinite", "Pausar indefinidamente"],
+                      ["minutes30", t("sidebar.pause_30m")],
+                      ["hour1", t("sidebar.pause_1h")],
+                      ["until_tomorrow", t("sidebar.pause_tomorrow")],
+                      ["indefinite", t("sidebar.pause_indef")],
                     ] as [PauseDurationOption, string][]
                   ).map(([opt, label]) => (
                     <button
@@ -457,7 +473,7 @@ export const Sidebar = memo(function Sidebar({
         {account.keyring_backed && (
           <div className="flex items-center gap-1.5 px-1.5 pt-1 text-[0.6875rem] text-black/60 dark:text-white/60">
             <ShieldCheck className="w-3 h-3 text-emerald-500 shrink-0" />
-            <span className="truncate">Cifrado con GNOME Keyring</span>
+            <span className="truncate">{t("sidebar.keyring_encrypted")}</span>
           </div>
         )}
       </div>

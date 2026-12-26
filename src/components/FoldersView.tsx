@@ -50,6 +50,7 @@ import {
   formatSpeed,
   syncModeLabel,
 } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 interface FoldersViewProps {
   pairs: SyncPair[];
@@ -72,6 +73,7 @@ export function FoldersView({
   onRefresh,
   showToast,
 }: FoldersViewProps) {
+  const { lang, t } = useI18n();
   const [inspectResult, setInspectResult] = useState<{
     pairId: string;
     explanation: FileSyncExplanation;
@@ -142,8 +144,8 @@ export function FoldersView({
       showToast(
         "info",
         !pair.protect_deletes
-          ? `Escudo 'Proteger contra borrados' activado en ${pair.name}.`
-          : `Escudo 'Proteger contra borrados' desactivado en ${pair.name}.`
+          ? t("folders.protect_on_toast", { name: pair.name })
+          : t("folders.protect_off_toast", { name: pair.name })
       );
       onRefresh();
     } catch (e) {
@@ -171,10 +173,7 @@ export function FoldersView({
     try {
       await invoke("remove_sync_pair", { pairId: pair.id });
       setConfirmRemoveId(null);
-      showToast(
-        "info",
-        `Carpeta '${pair.name}' desvinculada. Tus archivos locales y en Drive no se tocaron.`
-      );
+      showToast("info", t("folders.unlinked_toast", { name: pair.name }));
       onRefresh();
     } catch (e) {
       showToast("error", String(e));
@@ -188,7 +187,7 @@ export function FoldersView({
       const selected = await open({
         multiple: false,
         defaultPath: pair.local_path,
-        title: `¿Por qué no sincroniza? — Seleccioná un archivo dentro de ${pair.name}`,
+        title: t("folders.inspect_dialog_title", { name: pair.name }),
       });
       if (!selected || typeof selected !== "string") return;
       const explanation = await invoke<FileSyncExplanation>("inspect_why_not_synced", {
@@ -204,9 +203,9 @@ export function FoldersView({
   const handleOverrideContext = async () => {
     try {
       await invoke("override_context_pause_now");
-      showToast("info", "Sincronización forzada activada para esta sesión.");
+      showToast("info", t("app.resume_forced_toast"));
     } catch (e) {
-      showToast("error", `No se pudo forzar la sincronización: ${String(e)}`);
+      showToast("error", t("folders.force_sync_error", { error: String(e) }));
     }
   };
 
@@ -214,21 +213,23 @@ export function FoldersView({
     try {
       await invoke("resume_all_sync");
     } catch (e) {
-      showToast("error", `No se pudo reanudar: ${String(e)}`);
+      showToast("error", t("folders.resume_error", { error: String(e) }));
     }
   };
 
   const safeOpenLocal = (path: string) => {
-    openPath(path).catch((e) => showToast("error", `No se pudo abrir la carpeta: ${String(e)}`));
+    openPath(path).catch((e) =>
+      showToast("error", t("folders.open_folder_error", { error: String(e) }))
+    );
   };
 
   const safeOpenDriveWeb = () => {
     openUrl("https://drive.google.com/drive/my-drive").catch((e) =>
-      showToast("error", `No se pudo abrir Google Drive web: ${String(e)}`)
+      showToast("error", t("folders.open_drive_error", { error: String(e) }))
     );
   };
 
-  const countdown = formatCountdown(snapshot.paused_until);
+  const countdown = formatCountdown(snapshot.paused_until, lang);
   const isGloballyPaused = snapshot.global_paused || Boolean(snapshot.context_paused_reason);
 
   return (
@@ -236,14 +237,14 @@ export function FoldersView({
       {/* Encabezado */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-semibold tracking-tight">Carpetas sincronizadas</h2>
+          <h2 className="text-xl font-semibold tracking-tight">{t("folders.title")}</h2>
           <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
-            Archivos reales en tu disco sincronizados en tiempo real con Google Drive.
+            {t("folders.subtitle")}
           </p>
         </div>
         <button type="button" onClick={onAddFolder} className="icloud-btn-primary shrink-0">
           <Plus className="w-4 h-4" />
-          Agregar carpeta
+          {t("folders.add_btn")}
         </button>
       </div>
 
@@ -253,12 +254,13 @@ export function FoldersView({
           <div className="flex items-center gap-2.5 text-xs text-red-700 dark:text-red-300 min-w-0">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
-              Tu sesión de Google Drive expiró o fue revocada (<code>invalid_grant</code>).
-              Reconectá en 1 clic para reanudar.
+              {t("folders.auth_expired_prefix")}
+              <code>invalid_grant</code>
+              {t("folders.auth_expired_suffix")}
             </span>
           </div>
           <button type="button" onClick={onOpenOAuthUpgrade} className="icloud-btn-primary text-xs py-1.5 shrink-0">
-            Reconectar cuenta
+            {t("folders.reconnect_account")}
           </button>
         </div>
       )}
@@ -269,13 +271,13 @@ export function FoldersView({
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
               <strong>
-                {snapshot.unresolved_conflicts} archivo(s) en conflicto
+                {t("folders.conflicts_banner_strong", { count: snapshot.unresolved_conflicts })}
               </strong>{" "}
-              requieren tu decisión (versión principal vs. alternativa).
+              {t("folders.conflicts_banner_tail")}
             </span>
           </div>
           <button type="button" onClick={onOpenConflicts} className="icloud-btn-primary text-xs py-1.5 shrink-0">
-            Resolver conflictos
+            {t("folders.resolve_conflicts")}
           </button>
         </div>
       )}
@@ -287,7 +289,7 @@ export function FoldersView({
             <span>{snapshot.context_paused_reason}</span>
           </div>
           <button type="button" onClick={handleOverrideContext} className="icloud-btn-secondary text-xs py-1.5 shrink-0">
-            Sincronizar igual ahora
+            {t("folders.sync_anyway_now")}
           </button>
         </div>
       )}
@@ -297,11 +299,11 @@ export function FoldersView({
           <div className="flex items-center gap-2.5 text-xs text-black/75 dark:text-white/75 min-w-0">
             <Pause className="w-4 h-4 text-amber-500 shrink-0" />
             <span>
-              Sincronización en pausa global{countdown ? ` · ${countdown}` : ""}.
+              {t("folders.global_paused", { countdown: countdown ? ` · ${countdown}` : "" })}
             </span>
           </div>
           <button type="button" onClick={handleResumeGlobal} className="icloud-btn-primary text-xs py-1.5 shrink-0">
-            Reanudar ahora
+            {t("folders.resume_now")}
           </button>
         </div>
       )}
@@ -313,15 +315,14 @@ export function FoldersView({
             <Folder className="w-7 h-7" />
           </div>
           <div className="space-y-1">
-            <h3 className="text-base font-semibold">Todavía no vinculaste carpetas</h3>
+            <h3 className="text-base font-semibold">{t("folders.empty_title")}</h3>
             <p className="text-xs text-black/55 dark:text-white/55 max-w-sm mx-auto">
-              Elegí una carpeta local (como Documentos, Escritorio o tus proyectos) y
-              sincronizala en modo Bidireccional o Unidireccional con Google Drive.
+              {t("folders.empty_desc")}
             </p>
           </div>
           <button type="button" onClick={onAddFolder} className="icloud-btn-primary">
             <Plus className="w-4 h-4" />
-            Vincular primera carpeta
+            {t("folders.empty_cta")}
           </button>
         </div>
       ) : (
@@ -363,10 +364,7 @@ export function FoldersView({
                   if (rt?.pending_approval) {
                     onOpenSafetyApproval(pair.id);
                   } else {
-                    showToast(
-                      "warn",
-                      "Bloqueo de seguridad activo sin detalles pendientes. Revisá el estado de la carpeta."
-                    );
+                    showToast("warn", t("folders.safety_missing_warn"));
                   }
                 }}
                 onRequestRemove={() => setConfirmRemoveId(pair.id)}
@@ -465,6 +463,7 @@ const PairCard = memo(function PairCard({
   onCancelRemove: () => void;
   onConfirmRemove: () => void;
 }) {
+  const { lang, t } = useI18n();
   const status: PairRuntimeStatus = runtime?.status ?? (pair.paused ? "paused" : "idle");
   const isSyncing = status === "syncing";
   const isQueued = status === "queued";
@@ -491,15 +490,15 @@ const PairCard = memo(function PairCard({
               </h3>
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-black/[0.05] dark:bg-white/[0.08] text-black/75 dark:text-white/80">
                 <ModeIcon className="w-3 h-3" />
-                {syncModeLabel(pair.mode)}
+                {syncModeLabel(pair.mode, lang)}
               </span>
               {pair.protect_deletes && (
                 <span
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                  title="Los borrados nunca se propagan en esta carpeta"
+                  title={t("folders.no_deletes_tooltip")}
                 >
                   <Shield className="w-3 h-3" />
-                  Sin borrados
+                  {t("folders.no_deletes_badge")}
                 </span>
               )}
               <StatusPill status={status} lastSyncAt={pair.last_sync_at} />
@@ -507,9 +506,9 @@ const PairCard = memo(function PairCard({
 
             <p
               className="text-xs text-black/60 dark:text-white/60 truncate font-mono select-text"
-              title={`${pair.local_path} ↔ Drive:/${pair.remote_path || "(Raíz)"}`}
+              title={`${pair.local_path} ↔ Drive:/${pair.remote_path || t("common.root")}`}
             >
-              {pair.local_path} ↔ Drive:/{pair.remote_path || "(Raíz)"}
+              {pair.local_path} ↔ Drive:/{pair.remote_path || t("common.root")}
             </p>
 
             {/* Pills de transparencia (Google Docs omitidos + archivos excluidos) */}
@@ -519,9 +518,9 @@ const PairCard = memo(function PairCard({
                   type="button"
                   onClick={onOpenDriveWeb}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[0.6875rem] bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/15 transition cursor-pointer"
-                  title="Los documentos nativos de Google Docs/Sheets/Slides permanecen editables en Drive web"
+                  title={t("folders.gdocs_tooltip")}
                 >
-                  {pair.skipped_gdocs_count} Google Docs solo en Drive
+                  {t("folders.gdocs_badge", { count: pair.skipped_gdocs_count })}
                   <ExternalLink className="w-3 h-3" />
                 </button>
               )}
@@ -530,19 +529,19 @@ const PairCard = memo(function PairCard({
                   type="button"
                   onClick={onShowExcluded}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[0.6875rem] bg-black/[0.06] hover:bg-black/[0.11] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-black/70 dark:text-white/75 transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
-                  title="Clic para ver qué archivos o carpetas fueron omitidos por tus reglas de exclusión"
+                  title={t("folders.excluded_tooltip")}
                 >
-                  {pair.skipped_excluded_count} omitidos por reglas · Ver lista
+                  {t("folders.excluded_badge", { count: pair.skipped_excluded_count })}
                 </button>
               )}
               <button
                 type="button"
                 onClick={onInspectWhy}
                 className="inline-flex items-center gap-1 text-[0.6875rem] text-black/60 dark:text-white/60 hover:text-[#007AFF] transition cursor-pointer"
-                title="Elegí cualquier archivo dentro de esta carpeta para saber si se sincroniza o qué regla lo ignora"
+                title={t("folders.why_not_synced_tooltip")}
               >
                 <HelpCircle className="w-3 h-3" />
-                ¿Por qué no sincroniza un archivo?
+                {t("folders.why_not_synced")}
               </button>
             </div>
           </div>
@@ -553,10 +552,10 @@ const PairCard = memo(function PairCard({
           <IconAction
             title={
               isGloballyPaused
-                ? "Reanudá la sincronización global primero"
+                ? t("folders.action_sync_paused_tip")
                 : isQueued
-                ? "En cola de sincronización"
-                : "Sincronizar ahora"
+                ? t("folders.action_sync_queued_tip")
+                : t("folders.action_sync_now_tip")
             }
             onClick={onSyncNow}
             disabled={isSyncing || isQueued || pair.paused || isGloballyPaused || isCardBusy}
@@ -564,7 +563,7 @@ const PairCard = memo(function PairCard({
             <RefreshCw className={`w-4 h-4 ${isSyncing ? "animate-spin text-[#007AFF]" : ""}`} />
           </IconAction>
           <IconAction
-            title={pair.paused ? "Reanudar carpeta" : "Pausar carpeta"}
+            title={pair.paused ? t("folders.action_resume_tip") : t("folders.action_pause_tip")}
             onClick={onTogglePause}
             disabled={isCardBusy}
           >
@@ -573,8 +572,8 @@ const PairCard = memo(function PairCard({
           <IconAction
             title={
               pair.protect_deletes
-                ? "Desactivar 'Proteger contra borrados'"
-                : "Activar 'Proteger contra borrados' (nunca propaga eliminaciones)"
+                ? t("folders.action_protect_off_tip")
+                : t("folders.action_protect_on_tip")
             }
             onClick={onToggleProtect}
             disabled={isCardBusy}
@@ -583,14 +582,14 @@ const PairCard = memo(function PairCard({
               className={`w-4 h-4 ${pair.protect_deletes ? "text-emerald-500" : ""}`}
             />
           </IconAction>
-          <IconAction title="Editar nombre, modo y exclusiones" onClick={onEdit} disabled={isCardBusy}>
+          <IconAction title={t("folders.action_edit_tip")} onClick={onEdit} disabled={isCardBusy}>
             <SlidersHorizontal className="w-4 h-4" />
           </IconAction>
-          <IconAction title="Abrir carpeta local" onClick={onOpenLocal}>
+          <IconAction title={t("folders.action_open_local_tip")} onClick={onOpenLocal}>
             <FolderOpen className="w-4 h-4" />
           </IconAction>
           <IconAction
-            title="Desvincular carpeta (no borra archivos)"
+            title={t("folders.action_unlink_tip")}
             onClick={onRequestRemove}
             disabled={isCardBusy}
             danger
@@ -614,12 +613,11 @@ const PairCard = memo(function PairCard({
           <div className="flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-200 min-w-0 flex-1">
             <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              {runtime?.status_message ??
-                "El Escudo Anti-Borrado detuvo esta sincronización por seguridad."}
+              {runtime?.status_message ?? t("folders.safety_default_msg")}
             </span>
           </div>
           <button type="button" onClick={onReviewSafety} className="icloud-btn-primary text-xs py-1.5 shrink-0">
-            Revisar borrados
+            {t("folders.review_deletes")}
           </button>
         </div>
       )}
@@ -696,7 +694,7 @@ const PairCard = memo(function PairCard({
                 onClick={onEdit}
                 className="icloud-btn-secondary text-xs py-1 px-2.5"
               >
-                Editar exclusiones
+                {t("folders.edit_excludes")}
               </button>
             )}
             <button
@@ -704,7 +702,7 @@ const PairCard = memo(function PairCard({
               onClick={onDismissInspect}
               className="text-xs text-[#007AFF] font-medium cursor-pointer"
             >
-              Entendido
+              {t("common.understood")}
             </button>
           </div>
         </div>
@@ -714,19 +712,19 @@ const PairCard = memo(function PairCard({
       {confirmingRemove && (
         <div className="rounded-xl bg-black/[0.04] dark:bg-white/[0.06] p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
           <span>
-            ¿Desvincular <strong>{pair.name}</strong>? Tus archivos locales y en Google
-            Drive <strong>no se borrarán</strong>.
+            {t("folders.confirm_unlink_1")} <strong>{pair.name}</strong>
+            {t("folders.confirm_unlink_2")} <strong>{t("folders.confirm_unlink_3")}</strong>.
           </span>
           <div className="flex items-center gap-2 shrink-0">
             <button type="button" onClick={onCancelRemove} className="icloud-btn-secondary text-xs py-1">
-              Cancelar
+              {t("common.cancel")}
             </button>
             <button
               type="button"
               onClick={onConfirmRemove}
               className="px-3 py-1 rounded-xl text-xs font-medium bg-red-600 hover:bg-red-700 text-white cursor-pointer"
             >
-              Desvincular
+              {t("folders.unlink_btn")}
             </button>
           </div>
         </div>
@@ -746,6 +744,7 @@ function PairErrorBanner({
   fallbackMessage: string | null;
   onAction: (action: RecoveryAction) => void;
 }) {
+  const { t } = useI18n();
   const isAmber = status === "needs_resync";
   const isNeutral = status === "offline";
   const boxClass = isNeutral
@@ -764,17 +763,17 @@ function PairErrorBanner({
   const renderActionLabel = (a: RecoveryAction) => {
     switch (a) {
       case "retry_sync":
-        return { label: "Reintentar", icon: <RefreshCw className="w-3.5 h-3.5" />, primary: false };
+        return { label: t("folders.err_action_retry"), icon: <RefreshCw className="w-3.5 h-3.5" />, primary: false };
       case "force_resync":
-        return { label: "Ejecutar resync", icon: <RefreshCw className="w-3.5 h-3.5" />, primary: true };
+        return { label: t("folders.err_action_resync"), icon: <RefreshCw className="w-3.5 h-3.5" />, primary: true };
       case "reconnect_oauth":
-        return { label: "Reconectar cuenta", icon: <KeyRound className="w-3.5 h-3.5" />, primary: true };
+        return { label: t("folders.err_action_reconnect"), icon: <KeyRound className="w-3.5 h-3.5" />, primary: true };
       case "upgrade_custom_oauth":
-        return { label: "Activar API Propia", icon: <Zap className="w-3.5 h-3.5" />, primary: true };
+        return { label: t("folders.err_action_upgrade"), icon: <Zap className="w-3.5 h-3.5" />, primary: true };
       case "open_drive_web":
-        return { label: "Abrir Drive web", icon: <ExternalLink className="w-3.5 h-3.5" />, primary: false };
+        return { label: t("folders.err_action_drive_web"), icon: <ExternalLink className="w-3.5 h-3.5" />, primary: false };
       case "open_local_folder":
-        return { label: "Abrir carpeta", icon: <FolderOpen className="w-3.5 h-3.5" />, primary: false };
+        return { label: t("folders.err_action_open_folder"), icon: <FolderOpen className="w-3.5 h-3.5" />, primary: false };
     }
   };
 
@@ -817,7 +816,7 @@ function PairErrorBanner({
       {error?.technical_detail && (
         <details className="text-[0.6875rem] opacity-80">
           <summary className="cursor-pointer font-medium hover:underline">
-            Ver detalle técnico
+            {t("folders.err_tech_detail")}
           </summary>
           <pre className="mt-1.5 p-2 rounded-lg bg-black/[0.06] dark:bg-black/30 font-mono whitespace-pre-wrap break-all select-text">
             {error.technical_detail}
@@ -835,68 +834,69 @@ function StatusPill({
   status: PairRuntimeStatus;
   lastSyncAt: string | null;
 }) {
+  const { lang, t } = useI18n();
   switch (status) {
     case "queued":
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-[#007AFF]/10 text-[#007AFF]">
           <Clock className="w-3 h-3" />
-          En cola
+          {t("folders.pill_queued")}
         </span>
       );
     case "syncing":
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-[#007AFF]/12 text-[#007AFF]">
           <RefreshCw className="w-3 h-3 animate-spin" />
-          Sincronizando
+          {t("folders.pill_syncing")}
         </span>
       );
     case "awaiting_approval":
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300">
           <ShieldAlert className="w-3 h-3" />
-          Revisión requerida
+          {t("folders.pill_approval")}
         </span>
       );
     case "paused":
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-black/[0.06] dark:bg-white/[0.09] text-black/60 dark:text-white/60">
           <Pause className="w-3 h-3" />
-          En pausa
+          {t("folders.pill_paused")}
         </span>
       );
     case "paused_timed":
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-amber-500/12 text-amber-700 dark:text-amber-300">
           <Clock className="w-3 h-3" />
-          Pausa temporal
+          {t("folders.pill_paused_timed")}
         </span>
       );
     case "paused_context":
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-blue-500/12 text-blue-700 dark:text-blue-300">
           <WifiOff className="w-3 h-3" />
-          Pausa inteligente
+          {t("folders.pill_paused_context")}
         </span>
       );
     case "offline":
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-black/[0.06] dark:bg-white/[0.09] text-black/60 dark:text-white/60">
           <CloudOff className="w-3 h-3" />
-          Sin conexión
+          {t("folders.pill_offline")}
         </span>
       );
     case "needs_resync":
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300">
           <AlertTriangle className="w-3 h-3" />
-          Requiere resync
+          {t("folders.pill_needs_resync")}
         </span>
       );
     case "error":
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-red-500/12 text-red-600 dark:text-red-300">
           <AlertTriangle className="w-3 h-3" />
-          Error
+          {t("folders.pill_error")}
         </span>
       );
     default:
@@ -904,14 +904,14 @@ function StatusPill({
         return (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-black/[0.06] dark:bg-white/[0.09] text-black/65 dark:text-white/65">
             <Clock className="w-3 h-3" />
-            Pendiente de primera sincronización
+            {t("folders.pill_pending_first")}
           </span>
         );
       }
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">
           <CheckCircle2 className="w-3 h-3" />
-          Sincronizado · {formatRelativeTime(lastSyncAt)}
+          {t("folders.pill_synced", { time: formatRelativeTime(lastSyncAt, lang) })}
         </span>
       );
   }
@@ -924,20 +924,24 @@ function PairProgressBar({
   pairId: string;
   fallbackMessage: string | null;
 }) {
+  const { t } = useI18n();
   const stats = usePairLiveStats(pairId);
   const pct =
     stats && stats.total_bytes > 0
       ? Math.min(100, Math.round((stats.bytes / stats.total_bytes) * 100))
       : null;
   const liveTransferSpeed =
-    stats?.transferring?.reduce((acc, t) => acc + (t.speed > 0 ? t.speed : 0), 0) ?? 0;
+    stats?.transferring?.reduce((acc, item) => acc + (item.speed > 0 ? item.speed : 0), 0) ?? 0;
   const displaySpeed = liveTransferSpeed > 0 ? liveTransferSpeed : (stats?.speed ?? 0);
   const activeCount = stats?.transferring?.length ?? 0;
   const activeLabel = stats?.transferring?.[0]?.name
     ? activeCount > 1
-      ? `Transfiriendo: ${stats.transferring[0].name} (+${activeCount - 1} en paralelo)`
-      : `Transfiriendo: ${stats.transferring[0].name}`
-    : fallbackMessage ?? "Analizando cambios…";
+      ? t("folders.transferring_multi", {
+          name: stats.transferring[0].name,
+          more: activeCount - 1,
+        })
+      : t("folders.transferring_single", { name: stats.transferring[0].name })
+    : fallbackMessage ?? t("folders.analyzing_changes");
 
   return (
     <div className="rounded-xl bg-[#007AFF]/[0.06] border border-[#007AFF]/15 p-3 space-y-2">
@@ -954,8 +958,8 @@ function PairProgressBar({
                 formatEta(stats.eta) ? `ETA ${formatEta(stats.eta)}` : null,
               ]
                 .filter(Boolean)
-                .join(" · ") || "Analizando…"
-            : "Analizando…"}
+                .join(" · ") || t("folders.analyzing_short")
+            : t("folders.analyzing_short")}
         </span>
       </div>
       <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">

@@ -7,6 +7,7 @@ import {
   Cloud,
   ExternalLink,
   FileJson,
+  Globe,
   KeyRound,
   Loader2,
   Radar,
@@ -16,11 +17,13 @@ import {
   Zap,
 } from "lucide-react";
 import type {
+  AppLanguage,
   ExistingRcloneRemote,
   GcloudStatus,
   OAuthClientCredentials,
   SecretBackendInfo,
 } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 interface OnboardingViewProps {
   existingRemotes: ExistingRcloneRemote[];
@@ -29,6 +32,7 @@ interface OnboardingViewProps {
   detectedJson: OAuthClientCredentials | null;
   onClearDetectedJson: () => void;
   onConnected: () => void;
+  onChangeLanguage: (lang: AppLanguage) => Promise<void>;
   showToast: (kind: "info" | "success" | "warn" | "error", text: string) => void;
 }
 
@@ -39,8 +43,10 @@ export function OnboardingView({
   detectedJson,
   onClearDetectedJson,
   onConnected,
+  onChangeLanguage,
   showToast,
 }: OnboardingViewProps) {
+  const { lang, t } = useI18n();
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [sourceJsonPath, setSourceJsonPath] = useState<string | null>(null);
@@ -55,7 +61,7 @@ export function OnboardingView({
 
   const safeOpenUrl = (url: string) => {
     openUrl(url).catch((e) =>
-      showToast("error", `No se pudo abrir el enlace en el navegador: ${String(e)}`)
+      showToast("error", t("onboarding.open_url_error", { error: String(e) }))
     );
   };
 
@@ -93,7 +99,7 @@ export function OnboardingView({
       setClientSecret(creds.client_secret);
       setSourceJsonPath(creds.source_file);
       setErrorMsg(null);
-      showToast("success", "Credenciales OAuth extraídas del archivo JSON.");
+      showToast("success", t("onboarding.json_parsed_toast"));
     } catch (e) {
       setErrorMsg(String(e));
     }
@@ -105,7 +111,7 @@ export function OnboardingView({
     try {
       const projectId = await invoke<string>("setup_gcloud_project");
       setCreatedProject(projectId);
-      showToast("success", `Proyecto ${projectId} creado y Drive API habilitada.`);
+      showToast("success", t("onboarding.gcloud_ok_toast", { projectId }));
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
@@ -123,7 +129,7 @@ export function OnboardingView({
         sourceJsonPath: useShared ? null : sourceJsonPath,
         secureDeleteSourceJson: !useShared && secureDeleteJson,
       });
-      showToast("success", "¡Google Drive conectado correctamente!");
+      showToast("success", t("onboarding.connected_toast"));
       onConnected();
     } catch (e) {
       setErrorMsg(String(e));
@@ -137,7 +143,7 @@ export function OnboardingView({
     setErrorMsg(null);
     try {
       await invoke("import_existing_rclone_remote", { remoteName });
-      showToast("success", `Remote '${remoteName}' importado en GNUSync.`);
+      showToast("success", t("onboarding.imported_toast", { name: remoteName }));
       onConnected();
     } catch (e) {
       setErrorMsg(String(e));
@@ -156,17 +162,42 @@ export function OnboardingView({
   return (
     <div className="h-screen overflow-y-auto flex items-start justify-center p-6 md:p-10 bg-gradient-to-b from-[#F5F5F7] to-[#EAEAEE] dark:from-[#1C1C1E] dark:to-[#141416]">
       <div className="w-full max-w-2xl space-y-5">
+        {/* Selector rápido de idioma */}
+        <div className="flex justify-end">
+          <div className="inline-flex items-center gap-1 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] p-1 text-xs">
+            <Globe className="w-3.5 h-3.5 text-[#007AFF] ml-1.5 mr-0.5" />
+            {(
+              [
+                ["es", "Español"],
+                ["en", "English"],
+              ] as [AppLanguage, string][]
+            ).map(([code, label]) => (
+              <button
+                key={code}
+                type="button"
+                onClick={() => onChangeLanguage(code)}
+                className={`px-2.5 py-1 rounded-lg font-medium transition cursor-pointer ${
+                  lang === code
+                    ? "bg-[#007AFF] text-white shadow-sm"
+                    : "text-black/65 dark:text-white/70 hover:text-black dark:hover:text-white"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         {/* Encabezado estilo Apple */}
-        <div className="text-center space-y-2.5 pt-2">
+        <div className="text-center space-y-2.5">
           <div className="w-16 h-16 mx-auto rounded-[20px] bg-gradient-to-b from-[#45ABFF] via-[#147AFA] to-[#0A4FD9] flex items-center justify-center shadow-lg shadow-blue-500/25">
             <Cloud className="w-9 h-9 text-white" strokeWidth={2} />
           </div>
           <h1 className="text-2xl font-semibold tracking-tight">
-            Bienvenido a GNUSync
+            {t("onboarding.welcome")}
           </h1>
           <p className="text-sm text-black/60 dark:text-white/60 max-w-md mx-auto">
-            Sincronizá tus carpetas locales con Google Drive en tiempo real, con
-            cifrado local, escudo anti-borrado y sensación nativa estilo iCloud.
+            {t("onboarding.subtitle")}
           </p>
         </div>
 
@@ -177,10 +208,10 @@ export function OnboardingView({
               <div className="space-y-1">
                 <div className="flex items-center gap-2 text-sm font-semibold text-emerald-700 dark:text-emerald-300">
                   <Sparkles className="w-4 h-4" />
-                  Detectamos credenciales de rclone existentes (0 pasos en Google Cloud)
+                  {t("onboarding.existing_title")}
                 </div>
                 <p className="text-xs text-black/60 dark:text-white/65">
-                  Podemos importar tus credenciales sin modificar tu archivo original{" "}
+                  {t("onboarding.existing_desc")}{" "}
                   <code className="text-[0.6875rem]">~/.config/rclone/rclone.conf</code>.
                 </p>
               </div>
@@ -199,8 +230,8 @@ export function OnboardingView({
                   ) : (
                     <Zap className="w-3.5 h-3.5" />
                   )}
-                  Importar [{rem.name}]{" "}
-                  {rem.has_custom_oauth ? "(API Propia)" : "(Clave compartida)"}
+                  {t("onboarding.import_btn", { name: rem.name })}{" "}
+                  {rem.has_custom_oauth ? t("onboarding.own_api_tag") : t("onboarding.shared_key_tag")}
                 </button>
               ))}
             </div>
@@ -213,20 +244,19 @@ export function OnboardingView({
             <div>
               <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[0.6875rem] font-medium bg-[#007AFF]/12 text-[#007AFF] mb-1.5">
                 <Zap className="w-3 h-3" />
-                Recomendado · Máxima velocidad sin límites compartidos
+                {t("onboarding.recommended_badge")}
               </div>
               <h2 className="text-base font-semibold">
-                Conectar con OAuth propio de Google Cloud
+                {t("onboarding.oauth_title")}
               </h2>
               <p className="text-xs text-black/55 dark:text-white/55 mt-0.5">
-                Te lleva ~60 segundos una sola vez y elimina los límites de cuota y
-                velocidad de carga de Google Drive.
+                {t("onboarding.oauth_desc")}
               </p>
             </div>
             {watchingDownloads && (
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[0.6875rem] bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 shrink-0">
                 <Radar className="w-3.5 h-3.5 animate-pulse" />
-                Vigilando Descargas
+                {t("onboarding.watching_downloads")}
               </div>
             )}
           </div>
@@ -240,9 +270,9 @@ export function OnboardingView({
                   1
                 </span>
                 <div className="text-xs space-y-0.5">
-                  <p className="font-medium text-sm">Activar Google Drive API</p>
+                  <p className="font-medium text-sm">{t("onboarding.step1_title")}</p>
                   <p className="text-black/55 dark:text-white/55">
-                    Abre la pantalla directa oficial de Google para elegir/crear proyecto y habilitar Drive API en 1 clic.
+                    {t("onboarding.step1_desc")}
                   </p>
                 </div>
               </div>
@@ -253,7 +283,7 @@ export function OnboardingView({
                     disabled={gcloudBusy}
                     onClick={handleGcloudSetup}
                     className="icloud-btn-secondary text-xs py-1.5"
-                    title={`Usar gcloud (${gcloud.authenticated_account})`}
+                    title={t("onboarding.step1_gcloud_title", { account: gcloud.authenticated_account })}
                   >
                     {gcloudBusy ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -272,7 +302,7 @@ export function OnboardingView({
                   }
                   className="icloud-btn-secondary text-xs py-1.5"
                 >
-                  Abrir flujo
+                  {t("onboarding.step1_open_flow")}
                   <ExternalLink className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -287,14 +317,18 @@ export function OnboardingView({
                   </span>
                   <div className="text-xs space-y-1">
                     <p className="font-medium text-sm">
-                      Publicar pantalla OAuth y crear cliente de escritorio
+                      {t("onboarding.step2_title")}
                     </p>
                     <p className="text-black/55 dark:text-white/55">
-                      En <strong>Audience</strong> elegí <em>Externo</em> y pulsá{" "}
-                      <strong>"Publish App" (En producción)</strong> para que el token{" "}
-                      <strong>no caduque cada 7 días</strong> (no requiere verificación para uso personal).
-                      Luego creá un cliente <strong>Aplicación de escritorio</strong> y tocá{" "}
-                      <strong>Descargar JSON</strong>.
+                      {t("onboarding.step2_desc_1")} <strong>Audience</strong>{" "}
+                      {t("onboarding.step2_desc_ext")}{" "}
+                      <strong>{t("onboarding.step2_desc_pub")}</strong>{" "}
+                      {t("onboarding.step2_desc_2")}{" "}
+                      <strong>{t("onboarding.step2_desc_7d")}</strong>{" "}
+                      {t("onboarding.step2_desc_3")}{" "}
+                      <strong>{t("onboarding.step2_desc_desktop")}</strong>{" "}
+                      {t("onboarding.step2_desc_4")}{" "}
+                      <strong>{t("onboarding.step2_desc_dl")}</strong>.
                     </p>
                   </div>
                 </div>
@@ -305,7 +339,7 @@ export function OnboardingView({
                   onClick={() => safeOpenUrl(authOverviewUrl)}
                   className="icloud-btn-secondary text-xs py-1.5"
                 >
-                  Abrir Google Auth Platform
+                  {t("onboarding.step2_open_auth")}
                   <ExternalLink className="w-3 h-3" />
                 </button>
                 <button
@@ -313,7 +347,7 @@ export function OnboardingView({
                   onClick={() => safeOpenUrl(createClientUrl)}
                   className="icloud-btn-secondary text-xs py-1.5"
                 >
-                  Crear cliente Desktop
+                  {t("onboarding.step2_create_client")}
                   <ExternalLink className="w-3 h-3" />
                 </button>
               </div>
@@ -328,10 +362,11 @@ export function OnboardingView({
                   </span>
                   <div className="text-xs">
                     <p className="font-medium text-sm">
-                      Captura automática de <code className="text-xs">client_secret_*.json</code>
+                      {t("onboarding.step3_title_prefix")}{" "}
+                      <code className="text-xs">client_secret_*.json</code>
                     </p>
                     <p className="text-black/55 dark:text-white/55">
-                      Apenas descargues el JSON, GNUSync lo completará solo. También podés seleccionarlo o pegarlo acá:
+                      {t("onboarding.step3_desc")}
                     </p>
                   </div>
                 </div>
@@ -341,7 +376,7 @@ export function OnboardingView({
                   className="icloud-btn-secondary text-xs py-1.5 shrink-0"
                 >
                   <FileJson className="w-3.5 h-3.5" />
-                  Elegir JSON
+                  {t("onboarding.step3_pick_json")}
                 </button>
               </div>
 
@@ -375,7 +410,7 @@ export function OnboardingView({
                 <div className="pl-9 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-700 dark:text-emerald-300">
                   <span className="flex items-center gap-1.5 truncate">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    Cargado desde: {sourceJsonPath.split("/").pop()}
+                    {t("onboarding.loaded_from", { file: sourceJsonPath.split("/").pop() ?? "" })}
                   </span>
                   <label className="flex items-center gap-1.5 text-black/65 dark:text-white/65 shrink-0 cursor-pointer">
                     <input
@@ -384,7 +419,7 @@ export function OnboardingView({
                       onChange={(e) => setSecureDeleteJson(e.target.checked)}
                       className="rounded accent-[#007AFF]"
                     />
-                    Eliminar JSON de Descargas de forma segura
+                    {t("onboarding.secure_delete_json")}
                   </label>
                 </div>
               )}
@@ -406,8 +441,8 @@ export function OnboardingView({
               className="text-xs text-black/55 dark:text-white/55 hover:text-black dark:hover:text-white underline underline-offset-2 cursor-pointer disabled:opacity-50"
             >
               {busyAction === "connect-shared"
-                ? "Autorizando clave compartida…"
-                : "Inicio rápido con clave compartida (velocidad limitada)"}
+                ? t("onboarding.shared_connecting")
+                : t("onboarding.shared_cta")}
             </button>
 
             <button
@@ -419,12 +454,12 @@ export function OnboardingView({
               {busyAction === "connect-custom" ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  Autorizando en el navegador…
+                  {t("onboarding.custom_connecting")}
                 </>
               ) : (
                 <>
                   <KeyRound className="w-4 h-4" />
-                  Autorizar y conectar Google Drive
+                  {t("onboarding.custom_cta")}
                 </>
               )}
             </button>
@@ -435,13 +470,9 @@ export function OnboardingView({
         <div className="flex items-center justify-center gap-2 text-xs text-black/50 dark:text-white/50">
           <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
           {secretsInfo.encrypted_config_enabled ? (
-            <span>
-              Tus credenciales se cifrarán automáticamente con una clave de 256 bits en GNOME Keyring.
-            </span>
+            <span>{t("onboarding.keyring_notice")}</span>
           ) : (
-            <span>
-              {secretsInfo.warning ?? "Configuración aislada con permisos 0600 en ~/.config/gnusync/."}
-            </span>
+            <span>{secretsInfo.warning ?? t("onboarding.fallback_notice")}</span>
           )}
         </div>
       </div>

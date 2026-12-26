@@ -885,6 +885,20 @@ async fn set_theme(
 }
 
 #[tauri::command]
+async fn set_language(
+    state: State<'_, AppState>,
+    language: crate::config::AppLanguage,
+) -> Result<crate::config::AppLanguage, String> {
+    {
+        let mut cfg = state.coordinator.config.write().await;
+        cfg.settings.language = language;
+        save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+    }
+    state.coordinator.emit_snapshot().await;
+    Ok(language)
+}
+
+#[tauri::command]
 async fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
     sync_autostart_entry(enabled).map_err(|e| e.to_string())?;
     let mut cfg = state.coordinator.config.write().await;
@@ -962,7 +976,7 @@ async fn save_settings(
     }
 
     sync_autostart_entry(settings.autostart).map_err(|e| e.to_string())?;
-    let (excludes_changed, restart_needed, context_or_poll_changed, poll_changed) = {
+    let (excludes_changed, restart_needed, context_or_poll_changed, poll_changed, language_changed) = {
         let mut cfg = state.coordinator.config.write().await;
         let excl = cfg.settings.global_excludes != settings.global_excludes;
         let restart = excl
@@ -970,13 +984,14 @@ async fn save_settings(
             || cfg.settings.drive_chunk_size != settings.drive_chunk_size
             || cfg.settings.bandwidth_limit != settings.bandwidth_limit;
         let poll = cfg.settings.remote_poll_secs != settings.remote_poll_secs;
+        let lang_chg = cfg.settings.language != settings.language;
         let ctx_chg = poll
             || cfg.settings.pause_on_metered != settings.pause_on_metered
             || cfg.settings.pause_on_low_battery != settings.pause_on_low_battery
             || cfg.settings.low_battery_threshold != settings.low_battery_threshold;
         cfg.settings = settings.clone();
         save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
-        (excl, restart, ctx_chg, poll)
+        (excl, restart, ctx_chg, poll, lang_chg)
     };
     if excludes_changed {
         state.coordinator.refresh_watchers().await;
@@ -989,6 +1004,8 @@ async fn save_settings(
     }
     if context_or_poll_changed {
         state.coordinator.on_settings_updated(poll_changed).await;
+    } else if language_changed {
+        state.coordinator.emit_snapshot().await;
     }
     Ok(settings)
 }
@@ -1388,6 +1405,7 @@ pub fn run() {
             restore_from_trash,
             set_ui_scale,
             set_theme,
+            set_language,
             set_autostart,
             save_settings,
             get_appimage_integration_status,

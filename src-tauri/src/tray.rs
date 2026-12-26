@@ -1,3 +1,4 @@
+use crate::config::AppLanguage;
 use crate::db::ActivityEntry;
 use crate::sync::{GlobalSyncSnapshot, PairRuntimeStatus, PauseDurationOption, SyncCoordinator};
 use std::sync::{Arc, Mutex};
@@ -7,13 +8,55 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, Runtime};
 
 pub const TRAY_ID: &str = "gnusync-tray";
-const INITIAL_STATUS_LABEL: &str = "GNUSync · Listo";
 const MAX_RECENT_ITEMS: usize = 3;
 const MAX_RECENT_NAME_CHARS: usize = 36;
 const MAX_RECENT_PAIR_CHARS: usize = 18;
 
+struct TrayStrings {
+    initial_status: &'static str,
+    sync_now: &'static str,
+    pause_menu: &'static str,
+    pause_30m: &'static str,
+    pause_1h: &'static str,
+    pause_tomorrow: &'static str,
+    pause_indef: &'static str,
+    resume_sync: &'static str,
+    open_app: &'static str,
+    quit_app: &'static str,
+}
+
+fn tray_strings(lang: AppLanguage) -> TrayStrings {
+    match lang {
+        AppLanguage::Es => TrayStrings {
+            initial_status: "GNUSync · Listo",
+            sync_now: "Sincronizar todo ahora",
+            pause_menu: "Pausar sincronización",
+            pause_30m: "Pausar 30 minutos",
+            pause_1h: "Pausar 1 hora",
+            pause_tomorrow: "Pausar hasta mañana",
+            pause_indef: "Pausar indefinidamente",
+            resume_sync: "Reanudar sincronización",
+            open_app: "Abrir GNUSync",
+            quit_app: "Salir de GNUSync",
+        },
+        AppLanguage::En => TrayStrings {
+            initial_status: "GNUSync · Ready",
+            sync_now: "Sync all now",
+            pause_menu: "Pause syncing",
+            pause_30m: "Pause for 30 minutes",
+            pause_1h: "Pause for 1 hour",
+            pause_tomorrow: "Pause until tomorrow",
+            pause_indef: "Pause indefinitely",
+            resume_sync: "Resume syncing",
+            open_app: "Open GNUSync",
+            quit_app: "Quit GNUSync",
+        },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrayRenderSignature {
+    language: AppLanguage,
     visual: TrayVisualState,
     status_label: String,
     is_paused: bool,
@@ -25,8 +68,15 @@ struct TrayMenuInner<R: Runtime> {
     status_item: MenuItem<R>,
     sep_recent: PredefinedMenuItem<R>,
     recent_items: Vec<MenuItem<R>>,
+    sync_now: MenuItem<R>,
     pause_submenu: Submenu<R>,
+    pause_30: MenuItem<R>,
+    pause_1h: MenuItem<R>,
+    pause_tomorrow: MenuItem<R>,
+    pause_indef: MenuItem<R>,
     resume_item: MenuItem<R>,
+    open_item: MenuItem<R>,
+    quit_item: MenuItem<R>,
     last_sig: TrayRenderSignature,
 }
 
@@ -99,10 +149,15 @@ fn format_recent_label(act: &ActivityEntry) -> String {
 }
 
 pub fn infer_visual_state(snap: &GlobalSyncSnapshot) -> (TrayVisualState, String) {
+    let is_en = snap.language == AppLanguage::En;
     if snap.auth_expired {
         return (
             TrayVisualState::Alert,
-            "GNUSync · Sesión expirada (reconectar)".into(),
+            if is_en {
+                "GNUSync · Session expired (reconnect)".into()
+            } else {
+                "GNUSync · Sesión expirada (reconectar)".into()
+            },
         );
     }
     let has_approval = snap
@@ -112,13 +167,21 @@ pub fn infer_visual_state(snap: &GlobalSyncSnapshot) -> (TrayVisualState, String
     if has_approval {
         return (
             TrayVisualState::Alert,
-            "GNUSync · Revisión de seguridad requerida".into(),
+            if is_en {
+                "GNUSync · Safety review required".into()
+            } else {
+                "GNUSync · Revisión de seguridad requerida".into()
+            },
         );
     }
     if snap.unresolved_conflicts > 0 {
         return (
             TrayVisualState::Alert,
-            format!("GNUSync · {} conflicto(s) pendientes", snap.unresolved_conflicts),
+            if is_en {
+                format!("GNUSync · {} pending conflict(s)", snap.unresolved_conflicts)
+            } else {
+                format!("GNUSync · {} conflicto(s) pendientes", snap.unresolved_conflicts)
+            },
         );
     }
     let has_error = snap.pair_states.values().any(|s| {
@@ -128,7 +191,14 @@ pub fn infer_visual_state(snap: &GlobalSyncSnapshot) -> (TrayVisualState, String
         )
     });
     if has_error {
-        return (TrayVisualState::Alert, "GNUSync · Atención requerida".into());
+        return (
+            TrayVisualState::Alert,
+            if is_en {
+                "GNUSync · Attention required".into()
+            } else {
+                "GNUSync · Atención requerida".into()
+            },
+        );
     }
     let syncing_count = snap
         .pair_states
@@ -138,58 +208,79 @@ pub fn infer_visual_state(snap: &GlobalSyncSnapshot) -> (TrayVisualState, String
     if syncing_count > 0 {
         return (
             TrayVisualState::Syncing,
-            format!("GNUSync · Sincronizando {syncing_count} carpeta(s)…"),
+            if is_en {
+                format!("GNUSync · Syncing {syncing_count} folder(s)…")
+            } else {
+                format!("GNUSync · Sincronizando {syncing_count} carpeta(s)…")
+            },
         );
     }
     if snap.global_paused {
-        return (TrayVisualState::Paused, "GNUSync · En pausa".into());
+        return (
+            TrayVisualState::Paused,
+            if is_en {
+                "GNUSync · Paused".into()
+            } else {
+                "GNUSync · En pausa".into()
+            },
+        );
     }
     if let Some(reason) = &snap.context_paused_reason {
         let safe_reason = sanitize_menu_text(reason, 48);
         return (TrayVisualState::Paused, format!("GNUSync · {safe_reason}"));
     }
-    (TrayVisualState::Idle, "GNUSync · Al día".into())
+    (
+        TrayVisualState::Idle,
+        if is_en {
+            "GNUSync · Up to date".into()
+        } else {
+            "GNUSync · Al día".into()
+        },
+    )
 }
 
 fn build_persistent_tray_menu<R: Runtime>(
     app: &AppHandle<R>,
+    initial_lang: AppLanguage,
     initial_recent_labels: Vec<String>,
 ) -> Result<TrayMenuInner<R>, tauri::Error> {
+    let s = tray_strings(initial_lang);
     let status_item =
-        MenuItem::with_id(app, "status_header", INITIAL_STATUS_LABEL, false, None::<&str>)?;
+        MenuItem::with_id(app, "status_header", s.initial_status, false, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep_recent = PredefinedMenuItem::separator(app)?;
-    let sync_now = MenuItem::with_id(app, "sync_now", "Sincronizar todo ahora", true, None::<&str>)?;
+    let sync_now = MenuItem::with_id(app, "sync_now", s.sync_now, true, None::<&str>)?;
 
-    let pause_30 = MenuItem::with_id(app, "pause_30m", "Pausar 30 minutos", true, None::<&str>)?;
-    let pause_1h = MenuItem::with_id(app, "pause_1h", "Pausar 1 hora", true, None::<&str>)?;
+    let pause_30 = MenuItem::with_id(app, "pause_30m", s.pause_30m, true, None::<&str>)?;
+    let pause_1h = MenuItem::with_id(app, "pause_1h", s.pause_1h, true, None::<&str>)?;
     let pause_tomorrow =
-        MenuItem::with_id(app, "pause_tomorrow", "Pausar hasta mañana", true, None::<&str>)?;
+        MenuItem::with_id(app, "pause_tomorrow", s.pause_tomorrow, true, None::<&str>)?;
     let pause_indef =
-        MenuItem::with_id(app, "pause_indef", "Pausar indefinidamente", true, None::<&str>)?;
+        MenuItem::with_id(app, "pause_indef", s.pause_indef, true, None::<&str>)?;
     let pause_submenu = Submenu::with_items(
         app,
-        "Pausar sincronización",
+        s.pause_menu,
         true,
         &[&pause_30, &pause_1h, &pause_tomorrow, &pause_indef],
     )?;
 
-    let resume_item = MenuItem::with_id(
-        app,
-        "resume_sync",
-        "Reanudar sincronización",
-        false,
-        None::<&str>,
-    )?;
+    let resume_item =
+        MenuItem::with_id(app, "resume_sync", s.resume_sync, false, None::<&str>)?;
 
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let open_item = MenuItem::with_id(app, "open_app", "Abrir GNUSync", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit_app", "Salir de GNUSync", true, None::<&str>)?;
+    let open_item = MenuItem::with_id(app, "open_app", s.open_app, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit_app", s.quit_app, true, None::<&str>)?;
 
     let mut recent_items: Vec<MenuItem<R>> = Vec::with_capacity(initial_recent_labels.len());
     let mut mounted_recent_labels: Vec<String> = Vec::with_capacity(initial_recent_labels.len());
-    for (idx, label) in initial_recent_labels.into_iter().take(MAX_RECENT_ITEMS).enumerate() {
-        if let Ok(mi) = MenuItem::with_id(app, format!("recent_{idx}"), &label, false, None::<&str>) {
+    for (idx, label) in initial_recent_labels
+        .into_iter()
+        .take(MAX_RECENT_ITEMS)
+        .enumerate()
+    {
+        if let Ok(mi) =
+            MenuItem::with_id(app, format!("recent_{idx}"), &label, false, None::<&str>)
+        {
             recent_items.push(mi);
             mounted_recent_labels.push(label);
         }
@@ -218,11 +309,19 @@ fn build_persistent_tray_menu<R: Runtime>(
         status_item,
         sep_recent,
         recent_items,
+        sync_now,
         pause_submenu,
+        pause_30,
+        pause_1h,
+        pause_tomorrow,
+        pause_indef,
         resume_item,
+        open_item,
+        quit_item,
         last_sig: TrayRenderSignature {
+            language: initial_lang,
             visual: TrayVisualState::Idle,
-            status_label: INITIAL_STATUS_LABEL.into(),
+            status_label: s.initial_status.into(),
             is_paused: false,
             recent_labels: mounted_recent_labels,
         },
@@ -237,6 +336,12 @@ pub fn setup_tray<R: Runtime>(
         return Ok(());
     }
 
+    let initial_lang = coordinator
+        .config
+        .try_read()
+        .map(|c| c.settings.language)
+        .unwrap_or_default();
+    let initial_strings = tray_strings(initial_lang);
     let icon = load_tray_icon(TrayVisualState::Idle)?;
     let initial_recent_labels: Vec<String> = coordinator
         .db
@@ -246,13 +351,13 @@ pub fn setup_tray<R: Runtime>(
         .take(MAX_RECENT_ITEMS)
         .map(format_recent_label)
         .collect();
-    let menu_inner = build_persistent_tray_menu(app, initial_recent_labels)?;
+    let menu_inner = build_persistent_tray_menu(app, initial_lang, initial_recent_labels)?;
     let menu_ref = menu_inner.menu.clone();
 
     let coord_menu = coordinator.clone();
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        .tooltip(INITIAL_STATUS_LABEL)
+        .tooltip(initial_strings.initial_status)
         .menu(&menu_ref)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
@@ -353,6 +458,7 @@ pub fn update_tray_from_snapshot<R: Runtime>(app: &AppHandle<R>, snap: &GlobalSy
         .collect();
 
     let next_sig = TrayRenderSignature {
+        language: snap.language,
         visual,
         status_label: status_label.clone(),
         is_paused,
@@ -367,9 +473,24 @@ pub fn update_tray_from_snapshot<R: Runtime>(app: &AppHandle<R>, snap: &GlobalSy
         return;
     }
 
+    let lang_changed = inner.last_sig.language != snap.language;
     let icon_changed = inner.last_sig.visual != visual;
     let status_changed = inner.last_sig.status_label != status_label;
     let paused_changed = inner.last_sig.is_paused != is_paused;
+
+    // 0. Si cambió el idioma, actualizar todos los textos estáticos in-place
+    if lang_changed {
+        let s = tray_strings(snap.language);
+        let _ = inner.sync_now.set_text(s.sync_now);
+        let _ = inner.pause_submenu.set_text(s.pause_menu);
+        let _ = inner.pause_30.set_text(s.pause_30m);
+        let _ = inner.pause_1h.set_text(s.pause_1h);
+        let _ = inner.pause_tomorrow.set_text(s.pause_tomorrow);
+        let _ = inner.pause_indef.set_text(s.pause_indef);
+        let _ = inner.resume_item.set_text(s.resume_sync);
+        let _ = inner.open_item.set_text(s.open_app);
+        let _ = inner.quit_item.set_text(s.quit_app);
+    }
 
     // 1. Actualizar encabezado de estado in-place (solo ItemsPropertiesUpdated, sin LayoutUpdated)
     if status_changed {
@@ -437,8 +558,9 @@ mod tests {
     use crate::system::dbus::SystemContextState;
     use std::collections::HashMap;
 
-    fn sample_snapshot() -> GlobalSyncSnapshot {
+    fn sample_snapshot(language: AppLanguage) -> GlobalSyncSnapshot {
         GlobalSyncSnapshot {
+            language,
             global_paused: false,
             paused_until: None,
             context_paused_reason: None,
@@ -485,17 +607,23 @@ mod tests {
     }
 
     #[test]
-    fn infer_visual_state_prioritizes_auth_syncing_and_pause() {
-        let mut snap = sample_snapshot();
+    fn infer_visual_state_supports_spanish_and_english() {
+        let mut snap = sample_snapshot(AppLanguage::Es);
         assert_eq!(
             infer_visual_state(&snap),
             (TrayVisualState::Idle, "GNUSync · Al día".into())
         );
 
+        snap.language = AppLanguage::En;
+        assert_eq!(
+            infer_visual_state(&snap),
+            (TrayVisualState::Idle, "GNUSync · Up to date".into())
+        );
+
         snap.global_paused = true;
         assert_eq!(
             infer_visual_state(&snap),
-            (TrayVisualState::Paused, "GNUSync · En pausa".into())
+            (TrayVisualState::Paused, "GNUSync · Paused".into())
         );
 
         snap.pair_states.insert(
@@ -510,9 +638,21 @@ mod tests {
                 watcher_warning: None,
             },
         );
-        assert_eq!(infer_visual_state(&snap).0, TrayVisualState::Syncing);
+        assert_eq!(
+            infer_visual_state(&snap),
+            (
+                TrayVisualState::Syncing,
+                "GNUSync · Syncing 1 folder(s)…".into()
+            )
+        );
 
         snap.auth_expired = true;
-        assert_eq!(infer_visual_state(&snap).0, TrayVisualState::Alert);
+        assert_eq!(
+            infer_visual_state(&snap),
+            (
+                TrayVisualState::Alert,
+                "GNUSync · Session expired (reconnect)".into()
+            )
+        );
     }
 }

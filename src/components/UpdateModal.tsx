@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { UpdateInfo, UpdateProgress } from "../types/gnusync";
 import { formatBytes } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 interface UpdateModalProps {
   updateInfo: UpdateInfo;
@@ -26,6 +27,7 @@ export function UpdateModal({
   onClose,
   showToast,
 }: UpdateModalProps) {
+  const { locale, t } = useI18n();
   const [updating, setUpdating] = useState(false);
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -48,7 +50,7 @@ export function UpdateModal({
       downloaded_bytes: 0,
       total_bytes: updateInfo.asset_size ?? 0,
       percentage: 0,
-      message: `Iniciando descarga de GNUSync v${updateInfo.latest_version}…`,
+      message: t("update.starting_download", { version: updateInfo.latest_version }),
     });
     try {
       await invoke("download_and_apply_update");
@@ -56,7 +58,7 @@ export function UpdateModal({
       setError(String(e));
       setUpdating(false);
     }
-  }, [updateInfo.asset_size, updateInfo.latest_version]);
+  }, [t, updateInfo.asset_size, updateInfo.latest_version]);
 
   useEffect(() => {
     if (autoStart && updateInfo.can_auto_update && !autoStartedRef.current) {
@@ -75,13 +77,13 @@ export function UpdateModal({
 
   const handleOpenGitHub = () => {
     openUrl(updateInfo.release_url).catch((e) =>
-      showToast("error", `No se pudo abrir GitHub: ${String(e)}`)
+      showToast("error", t("update.open_github_error", { error: String(e) }))
     );
   };
 
   const handleOpenDownload = () => {
     openUrl(updateInfo.download_url ?? updateInfo.release_url).catch((e) =>
-      showToast("error", `No se pudo abrir la descarga: ${String(e)}`)
+      showToast("error", t("update.open_download_error", { error: String(e) }))
     );
   };
 
@@ -89,7 +91,7 @@ export function UpdateModal({
     if (!updateInfo.published_at) return null;
     const d = new Date(updateInfo.published_at);
     if (Number.isNaN(d.getTime())) return null;
-    return d.toLocaleDateString("es-AR", {
+    return d.toLocaleDateString(locale, {
       year: "numeric",
       month: "short",
       day: "numeric",
@@ -100,7 +102,7 @@ export function UpdateModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`Actualización disponible GNUSync v${updateInfo.latest_version}`}
+      aria-label={t("update.aria", { version: updateInfo.latest_version })}
       className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div className="icloud-card w-full max-w-lg p-5 sm:p-6 gap-4 shadow-2xl max-h-[90vh] flex flex-col">
@@ -111,7 +113,7 @@ export function UpdateModal({
             </div>
             <div className="min-w-0">
               <h3 className="text-base font-semibold truncate">
-                Actualización disponible
+                {t("update.title")}
               </h3>
               <div className="flex flex-wrap items-center gap-1.5 text-xs text-black/65 dark:text-white/65 mt-0.5">
                 <span className="font-mono">v{updateInfo.current_version}</span>
@@ -129,7 +131,7 @@ export function UpdateModal({
           <button
             type="button"
             disabled={updating}
-            aria-label="Cerrar"
+            aria-label={t("common.close")}
             onClick={onClose}
             className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer disabled:opacity-40 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
           >
@@ -147,7 +149,7 @@ export function UpdateModal({
               </div>
             ) : (
               <p className="text-xs text-black/60 dark:text-white/60">
-                Nueva publicación disponible en GitHub (avaloslucas/GNUSync).
+                {t("update.no_notes_fallback")}
               </p>
             )}
           </div>
@@ -185,8 +187,8 @@ export function UpdateModal({
           {!updateInfo.can_auto_update && !updating && (
             <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
               {updateInfo.download_url
-                ? "Para actualizar automáticamente, ejecutá GNUSync desde su archivo .AppImage o instalalo con appimage-setup. También podés descargar la nueva versión desde GitHub."
-                : "Esta publicación en GitHub todavía no tiene un archivo .AppImage adjunto. Podés revisarla en GitHub."}
+                ? t("update.manual_hint_download")
+                : t("update.manual_hint_no_asset")}
             </p>
           )}
 
@@ -204,7 +206,7 @@ export function UpdateModal({
             onClick={handleOpenGitHub}
             className="icloud-btn-secondary text-xs"
           >
-            Ver en GitHub
+            {t("update.view_github")}
             <ExternalLink className="w-3.5 h-3.5" />
           </button>
 
@@ -215,7 +217,7 @@ export function UpdateModal({
               onClick={onClose}
               className="icloud-btn-secondary text-xs"
             >
-              Más tarde
+              {t("update.later")}
             </button>
             {updateInfo.can_auto_update ? (
               <button
@@ -227,12 +229,12 @@ export function UpdateModal({
                 {updating ? (
                   <>
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    Actualizando…
+                    {t("update.updating")}
                   </>
                 ) : (
                   <>
                     <Download className="w-3.5 h-3.5" />
-                    Actualizar automáticamente
+                    {t("update.auto_update_btn")}
                   </>
                 )}
               </button>
@@ -243,7 +245,9 @@ export function UpdateModal({
                 className="icloud-btn-primary text-xs"
               >
                 <Download className="w-3.5 h-3.5" />
-                {updateInfo.download_url ? "Descargar AppImage" : "Abrir publicación"}
+                {updateInfo.download_url
+                  ? t("update.download_appimage")
+                  : t("update.open_release")}
               </button>
             )}
           </div>

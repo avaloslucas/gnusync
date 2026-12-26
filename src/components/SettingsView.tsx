@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   Gauge,
+  Globe,
   Info,
   KeyRound,
   Laptop,
@@ -29,6 +30,7 @@ import { UI_SCALE_MAX, UI_SCALE_MIN } from "../hooks/useUiScale";
 import type {
   AccountConfig,
   AppImageIntegrationStatus,
+  AppLanguage,
   GlobalSettings,
   SecretBackendInfo,
   ThemeMode,
@@ -36,6 +38,7 @@ import type {
   UpdateInfo,
 } from "../types/gnusync";
 import { formatBytes } from "../types/gnusync";
+import { useI18n } from "../i18n";
 
 const DEFAULT_GLOBAL_EXCLUDES = [
   ".git/**",
@@ -100,6 +103,7 @@ interface SettingsViewProps {
   onDirtyChange?: (dirty: boolean) => void;
   onSaved: () => void;
   onPatchLocalSettings: (partial: Partial<GlobalSettings>) => void;
+  onChangeLanguage: (lang: AppLanguage) => Promise<void>;
   onOpenOAuthUpgrade: () => void;
   onDisconnected: () => void;
   updateInfo: UpdateInfo | null;
@@ -122,6 +126,7 @@ export function SettingsView({
   onDirtyChange,
   onSaved,
   onPatchLocalSettings,
+  onChangeLanguage,
   onOpenOAuthUpgrade,
   onDisconnected,
   updateInfo,
@@ -130,6 +135,7 @@ export function SettingsView({
   onOpenUpdateModal,
   showToast,
 }: SettingsViewProps) {
+  const { lang, t } = useI18n();
   const [draft, setDraft] = useState<GlobalSettings>(settings);
   const [numText, setNumText] = useState<Record<NumericFieldKey, string>>(() =>
     makeNumericStrings(settings)
@@ -159,6 +165,7 @@ export function SettingsView({
         ...prev,
         autostart: settings.autostart,
         theme: settings.theme,
+        language: settings.language,
         ui_scale: settings.ui_scale,
       }));
     }
@@ -188,13 +195,11 @@ export function SettingsView({
       onPatchLocalSettings({ autostart: enabled });
       showToast(
         "success",
-        enabled
-          ? "Inicio automático activado: GNUSync arrancará en el system tray al iniciar sesión."
-          : "Inicio automático desactivado."
+        enabled ? t("settings.autostart_on_toast") : t("settings.autostart_off_toast")
       );
     } catch (e) {
       setDraft((prev) => ({ ...prev, autostart: !enabled }));
-      showToast("error", `No se pudo actualizar el inicio automático: ${String(e)}`);
+      showToast("error", t("settings.autostart_error", { error: String(e) }));
     } finally {
       setAutostartBusy(false);
     }
@@ -209,8 +214,13 @@ export function SettingsView({
     } catch (e) {
       setDraft((prev) => ({ ...prev, theme: prevTheme }));
       onPatchLocalSettings({ theme: prevTheme });
-      showToast("error", `No se pudo cambiar el tema: ${String(e)}`);
+      showToast("error", t("settings.theme_error", { error: String(e) }));
     }
+  };
+
+  const handleSelectLanguage = async (nextLang: AppLanguage) => {
+    setDraft((prev) => ({ ...prev, language: nextLang }));
+    await onChangeLanguage(nextLang);
   };
 
   const handleNumChange = (key: NumericFieldKey, val: string) => {
@@ -288,6 +298,7 @@ export function SettingsView({
       const updated: GlobalSettings = {
         ...draft,
         ...clampedNums,
+        language: lang,
         ui_scale: uiScale,
         bandwidth_limit: draft.bandwidth_limit?.trim() || null,
         global_excludes: excludesText
@@ -300,14 +311,14 @@ export function SettingsView({
       onDirtyChange?.(false);
       onPatchLocalSettings(updated);
       setNumText(makeNumericStrings(updated));
-      showToast("success", "Ajustes guardados y aplicados.");
+      showToast("success", t("settings.saved_toast"));
       onSaved();
     } catch (e) {
       showToast("error", String(e));
     } finally {
       setSaving(false);
     }
-  }, [draft, excludesText, numText, onDirtyChange, onPatchLocalSettings, onSaved, showToast, uiScale]);
+  }, [draft, excludesText, lang, numText, onDirtyChange, onPatchLocalSettings, onSaved, showToast, t, uiScale]);
 
   const handleSaveRef = useRef(handleSave);
   handleSaveRef.current = handleSave;
@@ -330,10 +341,7 @@ export function SettingsView({
     try {
       const updated = await invoke<AppImageIntegrationStatus>("install_appimage_with_setup");
       setLiveIntegration(updated);
-      showToast(
-        "success",
-        "GNUSync instalado con appimage-setup en ~/AppImages y agregado al menú de aplicaciones."
-      );
+      showToast("success", t("settings.install_ok_toast"));
       onSaved();
     } catch (e) {
       showToast("error", String(e));
@@ -375,9 +383,7 @@ export function SettingsView({
       setShowUninstallModal(false);
       showToast(
         "info",
-        removeAppData
-          ? "GNUSync y todos sus datos (configuración, caché e historial) fueron eliminados."
-          : "GNUSync desinstalado del sistema. Se conservaron tus datos y configuración."
+        removeAppData ? t("settings.uninstall_wipe_toast") : t("settings.uninstall_keep_toast")
       );
       onSaved();
     } catch (e) {
@@ -393,7 +399,7 @@ export function SettingsView({
     try {
       await invoke("disconnect_account");
       setConfirmDisconnect(false);
-      showToast("info", "Cuenta de Google Drive desconectada.");
+      showToast("info", t("settings.disconnect_toast"));
       onDisconnected();
     } catch (e) {
       showToast("error", String(e));
@@ -403,7 +409,9 @@ export function SettingsView({
   };
 
   const safeOpenExternal = (url: string, label: string) => {
-    openUrl(url).catch((e) => showToast("error", `No se pudo abrir ${label}: ${String(e)}`));
+    openUrl(url).catch((e) =>
+      showToast("error", t("settings.open_external_error", { label, error: String(e) }))
+    );
   };
 
   return (
@@ -411,15 +419,15 @@ export function SettingsView({
       <div className="sticky top-0 z-20 -mx-6 md:-mx-8 px-6 md:px-8 py-4 bg-[#F5F5F7]/92 dark:bg-[#1C1C1E]/92 backdrop-blur-md border-b border-black/[0.05] dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
-            <h2 className="text-xl font-semibold tracking-tight">Ajustes</h2>
+            <h2 className="text-xl font-semibold tracking-tight">{t("settings.title")}</h2>
             {isDirty && (
               <span className="px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-amber-500/15 text-amber-800 dark:text-amber-300">
-                Cambios sin guardar (Ctrl+S)
+                {t("settings.unsaved_badge")}
               </span>
             )}
           </div>
           <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
-            Rendimiento de carga, seguridad, contexto inteligente y comportamiento de escritorio.
+            {t("settings.subtitle")}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -430,7 +438,7 @@ export function SettingsView({
               onClick={handleDiscard}
               className="icloud-btn-secondary text-xs"
             >
-              Descartar
+              {t("common.discard")}
             </button>
           )}
           <button
@@ -440,7 +448,7 @@ export function SettingsView({
             className="icloud-btn-primary"
           >
             <Save className="w-4 h-4" />
-            {saving ? "Guardando…" : "Guardar cambios"}
+            {saving ? t("common.saving") : t("common.save_changes")}
           </button>
         </div>
       </div>
@@ -449,37 +457,41 @@ export function SettingsView({
       <section className="icloud-card p-5 space-y-4">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <KeyRound className="w-4 h-4 text-[#007AFF]" />
-          Cuenta Google Drive y OAuth
+          {t("settings.section_account")}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="space-y-1">
             <p className="font-medium text-sm">
-              {account.email ?? "Cuenta Google Drive conectada"}
+              {account.email ?? t("settings.account_connected_fallback")}
             </p>
             <div className="flex flex-wrap items-center gap-2">
               {account.using_custom_oauth ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium">
                   <Zap className="w-3 h-3" />
-                  API Propia ({account.client_id_preview ?? "configurada"})
+                  {t("settings.own_api_label", {
+                    preview: account.client_id_preview ?? t("settings.own_api_configured"),
+                  })}
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-800 dark:text-amber-300 font-medium">
-                  Clave compartida (velocidad limitada)
+                  {t("settings.shared_key_limited")}
                 </span>
               )}
               <span className="inline-flex items-center gap-1 text-black/60 dark:text-white/60">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
                 {secretsInfo.encrypted_config_enabled
-                  ? "rclone.conf cifrado con GNOME Keyring"
-                  : "Protegido con permisos 0600"}
+                  ? t("settings.keyring_encrypted")
+                  : t("settings.perms_0600")}
               </span>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
             <button type="button" onClick={onOpenOAuthUpgrade} className="icloud-btn-secondary text-xs">
-              {account.using_custom_oauth ? "Cambiar credenciales" : "Activar API Propia"}
+              {account.using_custom_oauth
+                ? t("settings.change_credentials")
+                : t("settings.enable_own_api")}
             </button>
             <button
               type="button"
@@ -487,7 +499,7 @@ export function SettingsView({
               className="icloud-btn-secondary text-xs text-red-600 dark:text-red-400"
             >
               <LogOut className="w-3.5 h-3.5" />
-              Desconectar
+              {t("settings.disconnect")}
             </button>
           </div>
         </div>
@@ -495,7 +507,9 @@ export function SettingsView({
         {confirmDisconnect && (
           <div className="rounded-xl bg-red-500/10 border border-red-500/25 p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
             <span className="text-red-800 dark:text-red-200">
-              ¿Desconectar <strong>{account.email ?? "tu cuenta de Google Drive"}</strong>? Se detendrá la sincronización y se eliminará el token local (tus archivos no se borran).
+              {t("settings.disconnect_confirm_1")}{" "}
+              <strong>{account.email ?? t("settings.disconnect_confirm_fallback")}</strong>
+              {t("settings.disconnect_confirm_2")}
             </span>
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -504,7 +518,7 @@ export function SettingsView({
                 onClick={() => setConfirmDisconnect(false)}
                 className="icloud-btn-secondary text-xs py-1"
               >
-                Cancelar
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -513,30 +527,30 @@ export function SettingsView({
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-medium bg-red-600 hover:bg-red-700 text-white cursor-pointer disabled:opacity-50"
               >
                 {disconnecting && <Loader2 className="w-3 h-3 animate-spin" />}
-                {disconnecting ? "Desconectando…" : "Sí, desconectar"}
+                {disconnecting ? t("settings.disconnecting") : t("settings.disconnect_yes")}
               </button>
             </div>
           </div>
         )}
       </section>
 
-      {/* Sistema, Tema y AppImage (cambios instantáneos) */}
+      {/* Sistema, Tema, Idioma y AppImage (cambios instantáneos) */}
       <section className="icloud-card p-5 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold">
             <Laptop className="w-4 h-4 text-[#007AFF]" />
-            Escritorio Linux y Apariencia
+            {t("settings.section_desktop")}
           </div>
           <span className="text-[0.6875rem] text-black/55 dark:text-white/55">
-            Se aplican al instante
+            {t("settings.instant_apply")}
           </span>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-          <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] cursor-pointer">
+          <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] cursor-pointer sm:col-span-2">
             <div className="space-y-0.5">
               <div className="flex items-center gap-2">
-                <p className="font-medium">Iniciar al arrancar la sesión</p>
+                <p className="font-medium">{t("settings.autostart_title")}</p>
                 <span
                   className={`px-1.5 py-0.5 rounded-full text-[0.625rem] font-medium ${
                     draft.autostart
@@ -544,15 +558,15 @@ export function SettingsView({
                       : "bg-black/[0.06] dark:bg-white/[0.08] text-black/60 dark:text-white/60"
                   }`}
                 >
-                  {draft.autostart ? "Activo" : "Inactivo"}
+                  {draft.autostart ? t("settings.status_active") : t("settings.status_inactive")}
                 </span>
               </div>
               <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
-                Abre GNUSync automáticamente en segundo plano con su ícono en el system tray.
+                {t("settings.autostart_desc")}
               </p>
               {draft.autostart && !traySupported && (
                 <p className="text-[0.6875rem] text-amber-800 dark:text-amber-300 pt-0.5">
-                  No se detectó StatusNotifier/AppIndicator en este escritorio; en GNOME activá la extensión AppIndicator para ver el ícono en la barra superior.
+                  {t("settings.autostart_no_tray_warn")}
                 </p>
               )}
             </div>
@@ -566,13 +580,13 @@ export function SettingsView({
           </label>
 
           <div className="p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] space-y-1.5">
-            <p className="font-medium">Tema visual</p>
+            <p className="font-medium">{t("settings.theme_title")}</p>
             <div className="flex gap-1.5">
               {(
                 [
-                  ["system", "Sistema"],
-                  ["light", "Claro"],
-                  ["dark", "Oscuro"],
+                  ["system", t("settings.theme_system")],
+                  ["light", t("settings.theme_light")],
+                  ["dark", t("settings.theme_dark")],
                 ] as [ThemeMode, string][]
               ).map(([m, label]) => (
                 <button
@@ -591,13 +605,42 @@ export function SettingsView({
             </div>
           </div>
 
+          <div className="p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] space-y-1.5">
+            <p className="font-medium inline-flex items-center gap-1.5">
+              <Globe className="w-3.5 h-3.5 text-[#007AFF]" />
+              {t("settings.language_title")}
+            </p>
+            <div className="flex gap-1.5">
+              {(
+                [
+                  ["es", t("settings.language_es")],
+                  ["en", t("settings.language_en")],
+                ] as [AppLanguage, string][]
+              ).map(([code, label]) => (
+                <button
+                  type="button"
+                  key={code}
+                  onClick={() => handleSelectLanguage(code)}
+                  className={`flex-1 py-1 rounded-lg text-xs font-medium cursor-pointer transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF] ${
+                    lang === code
+                      ? "bg-[#007AFF] text-white"
+                      : "bg-black/[0.05] dark:bg-white/[0.08]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] sm:col-span-2 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <p className="font-medium">Tamaño de texto de la interfaz</p>
+              <p className="font-medium">{t("settings.font_size_title")}</p>
               <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
-                Atajos: <kbd className="font-mono">Ctrl +</kbd> aumentar ·{" "}
-                <kbd className="font-mono">Ctrl −</kbd> disminuir ·{" "}
-                <kbd className="font-mono">Ctrl 0</kbd> restablecer
+                {t("settings.font_size_shortcuts_1")}{" "}
+                <kbd className="font-mono">Ctrl +</kbd> {t("settings.font_size_inc")} ·{" "}
+                <kbd className="font-mono">Ctrl −</kbd> {t("settings.font_size_dec")} ·{" "}
+                <kbd className="font-mono">Ctrl 0</kbd> {t("settings.font_size_reset")}
               </p>
             </div>
             <div className="inline-flex items-center gap-1.5">
@@ -605,7 +648,7 @@ export function SettingsView({
                 type="button"
                 onClick={onZoomOut}
                 disabled={uiScale <= UI_SCALE_MIN}
-                aria-label="Disminuir tamaño de texto"
+                aria-label={t("settings.font_size_dec_aria")}
                 className="icloud-btn-secondary py-1 px-2.5 text-xs"
               >
                 A−
@@ -613,7 +656,7 @@ export function SettingsView({
               <button
                 type="button"
                 onClick={onResetScale}
-                title="Clic para restablecer al 100%"
+                title={t("settings.font_size_reset_title")}
                 className="min-w-[3.75rem] py-1 px-2.5 rounded-xl text-xs font-mono font-medium bg-black/[0.05] hover:bg-black/[0.09] dark:bg-white/[0.08] dark:hover:bg-white/[0.13] transition cursor-pointer"
               >
                 {uiScale}%
@@ -622,7 +665,7 @@ export function SettingsView({
                 type="button"
                 onClick={onZoomIn}
                 disabled={uiScale >= UI_SCALE_MAX}
-                aria-label="Aumentar tamaño de texto"
+                aria-label={t("settings.font_size_inc_aria")}
                 className="icloud-btn-secondary py-1 px-2.5 text-xs"
               >
                 A+
@@ -636,11 +679,11 @@ export function SettingsView({
             <div className="text-black/60 dark:text-white/60 min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <p className="font-medium text-black/85 dark:text-white/90">
-                  Instalación en el sistema (appimage-setup)
+                  {t("settings.install_title")}
                 </p>
                 {liveIntegration.installed && (
                   <span className="px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">
-                    Instalado
+                    {t("settings.installed_badge")}
                   </span>
                 )}
               </div>
@@ -648,12 +691,12 @@ export function SettingsView({
                 {liveIntegration.installed
                   ? liveIntegration.installed_appimage_path ??
                     liveIntegration.desktop_entry_path ??
-                    "Registrado en el menú de aplicaciones"
+                    t("settings.installed_fallback")
                   : !liveIntegration.appimage_setup_available
-                  ? "No se encontró el script appimage-setup."
+                  ? t("settings.setup_missing")
                   : !liveIntegration.running_as_appimage
-                  ? "Ejecutá GNUSync desde su archivo .AppImage para instalarlo en ~/AppImages."
-                  : "Instala el .AppImage en ~/AppImages con ícono y acceso directo en el menú (appimage-setup --install)."}
+                  ? t("settings.not_appimage_hint")
+                  : t("settings.install_hint")}
               </p>
             </div>
 
@@ -665,7 +708,7 @@ export function SettingsView({
                 className="icloud-btn-secondary text-xs text-red-600 dark:text-red-400 shrink-0"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                {setupBusy ? "Desinstalando…" : "Desinstalar programa"}
+                {setupBusy ? t("settings.uninstalling") : t("settings.uninstall_btn")}
               </button>
             ) : (
               <button
@@ -679,7 +722,7 @@ export function SettingsView({
                 className="icloud-btn-primary text-xs shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
-                {setupBusy ? "Instalando…" : "Instalar programa"}
+                {setupBusy ? t("settings.installing") : t("settings.install_btn")}
               </button>
             )}
           </div>
@@ -690,14 +733,14 @@ export function SettingsView({
       <section className="icloud-card p-5 space-y-3">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <Wifi className="w-4 h-4 text-[#007AFF]" />
-          Pausa Inteligente (D-Bus)
+          {t("settings.section_smart_pause")}
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] cursor-pointer">
             <div>
-              <p className="font-medium">Pausar en redes medidas</p>
+              <p className="font-medium">{t("settings.pause_metered_title")}</p>
               <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
-                Detecta hotspots/datos móviles vía NetworkManager.
+                {t("settings.pause_metered_desc")}
               </p>
             </div>
             <input
@@ -712,7 +755,7 @@ export function SettingsView({
             <label className="flex items-center justify-between gap-2 cursor-pointer">
               <span className="font-medium inline-flex items-center gap-1.5">
                 <BatteryCharging className="w-3.5 h-3.5 text-emerald-500" />
-                Pausar con batería baja
+                {t("settings.pause_battery_title")}
               </span>
               <input
                 type="checkbox"
@@ -724,7 +767,7 @@ export function SettingsView({
               />
             </label>
             <div className="flex items-center gap-2 text-[0.6875rem] text-black/65 dark:text-white/65">
-              <span>Umbral (5–90%):</span>
+              <span>{t("settings.battery_threshold")}</span>
               <input
                 type="number"
                 min={5}
@@ -745,25 +788,25 @@ export function SettingsView({
       <section className="icloud-card p-5 space-y-4">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <Gauge className="w-4 h-4 text-[#007AFF]" />
-          Rendimiento de Google Drive y Escudo Anti-Borrado
+          {t("settings.section_perf")}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 items-end gap-3 text-xs">
           <div>
-            <label className="block font-medium mb-1">Chunk de subida</label>
+            <label className="block font-medium mb-1">{t("settings.chunk_size")}</label>
             <select
               value={draft.drive_chunk_size}
               onChange={(e) => setDraft({ ...draft, drive_chunk_size: e.target.value })}
               className="icloud-input text-xs"
             >
-              <option value="16M">16 MB (baja RAM)</option>
-              <option value="32M">32 MB</option>
-              <option value="64M">64 MB (recomendado)</option>
-              <option value="128M">128 MB (fibra rápida)</option>
+              <option value="16M">{t("settings.chunk_16")}</option>
+              <option value="32M">{t("settings.chunk_32")}</option>
+              <option value="64M">{t("settings.chunk_64")}</option>
+              <option value="128M">{t("settings.chunk_128")}</option>
             </select>
           </div>
           <div>
-            <label className="block font-medium mb-1">Transferencias paralelas (1–16)</label>
+            <label className="block font-medium mb-1">{t("settings.parallel_transfers")}</label>
             <input
               type="number"
               min={1}
@@ -775,16 +818,16 @@ export function SettingsView({
             />
           </div>
           <div>
-            <label className="block font-medium mb-1">Límite ancho de banda</label>
+            <label className="block font-medium mb-1">{t("settings.bandwidth_limit")}</label>
             <input
               value={draft.bandwidth_limit ?? ""}
               onChange={(e) => setDraft({ ...draft, bandwidth_limit: e.target.value })}
-              placeholder="Sin límite (ej. 10M o 5M:10M)"
+              placeholder={t("settings.bandwidth_placeholder")}
               className="icloud-input text-xs"
             />
           </div>
           <div>
-            <label className="block font-medium mb-1">Chequeo remoto (10–300 seg)</label>
+            <label className="block font-medium mb-1">{t("settings.remote_poll")}</label>
             <input
               type="number"
               min={10}
@@ -796,7 +839,7 @@ export function SettingsView({
             />
           </div>
           <div>
-            <label className="block font-medium mb-1">Alerta si borra &gt; archivos</label>
+            <label className="block font-medium mb-1">{t("settings.max_delete_count")}</label>
             <input
               type="number"
               min={1}
@@ -808,7 +851,7 @@ export function SettingsView({
             />
           </div>
           <div>
-            <label className="block font-medium mb-1">Alerta si borra &gt; % carpeta</label>
+            <label className="block font-medium mb-1">{t("settings.max_delete_percent")}</label>
             <input
               type="number"
               min={1}
@@ -820,7 +863,7 @@ export function SettingsView({
             />
           </div>
           <div>
-            <label className="block font-medium mb-1">Retención papelera local (días)</label>
+            <label className="block font-medium mb-1">{t("settings.trash_retention")}</label>
             <input
               type="number"
               min={1}
@@ -834,7 +877,7 @@ export function SettingsView({
           <label className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] cursor-pointer sm:col-span-2">
             <span className="font-medium inline-flex items-center gap-1.5">
               <Bell className="w-3.5 h-3.5 text-[#007AFF]" />
-              Notificar conflictos de archivos en el escritorio
+              {t("settings.notify_conflicts")}
             </span>
             <input
               type="checkbox"
@@ -848,7 +891,7 @@ export function SettingsView({
         <div className="space-y-1.5 text-xs">
           <div className="flex items-center justify-between gap-2">
             <label className="block font-medium">
-              Exclusiones globales (una regla por línea — se filtran antes de inotify)
+              {t("settings.global_excludes")}
             </label>
             <button
               type="button"
@@ -856,7 +899,7 @@ export function SettingsView({
               className="inline-flex items-center gap-1 text-[0.6875rem] text-[#007AFF] hover:underline cursor-pointer shrink-0"
             >
               <RotateCcw className="w-3 h-3" />
-              Restaurar predeterminadas
+              {t("settings.restore_defaults")}
             </button>
           </div>
           <textarea
@@ -873,7 +916,7 @@ export function SettingsView({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold">
             <Info className="w-4 h-4 text-[#007AFF]" />
-            Acerca de y Actualizaciones
+            {t("settings.section_about")}
           </div>
           {updateInfo?.update_available ? (
             <button
@@ -882,7 +925,7 @@ export function SettingsView({
               className="icloud-btn-primary text-xs py-1.5"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              Actualizar a v{updateInfo.latest_version}
+              {t("sidebar.update_to", { version: updateInfo.latest_version })}
             </button>
           ) : (
             <button
@@ -892,7 +935,7 @@ export function SettingsView({
               className="icloud-btn-secondary text-xs py-1.5"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
-              {checkingUpdates ? "Buscando…" : "Buscar actualizaciones"}
+              {checkingUpdates ? t("settings.checking_updates") : t("settings.check_updates")}
             </button>
           )}
         </div>
@@ -905,7 +948,7 @@ export function SettingsView({
               </span>
             </p>
             <p className="text-black/75 dark:text-white/75">
-              Autor: <span className="font-medium">Avalos Lucas Serafín</span>
+              {t("settings.author_label")} <span className="font-medium">Avalos Lucas Serafín</span>
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -922,7 +965,7 @@ export function SettingsView({
             <button
               type="button"
               onClick={() =>
-                safeOpenExternal("mailto:avaloslucas@gmail.com", "el cliente de correo")
+                safeOpenExternal("mailto:avaloslucas@gmail.com", t("settings.mail_client"))
               }
               className="inline-flex items-center gap-1.5 text-xs text-[#007AFF] hover:underline font-mono cursor-pointer"
             >
@@ -938,7 +981,7 @@ export function SettingsView({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Desinstalar GNUSync"
+          aria-label={t("settings.uninstall_modal_title")}
           className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div className="icloud-card w-full max-w-lg p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
@@ -948,9 +991,12 @@ export function SettingsView({
                   <AlertTriangle className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-semibold">Desinstalar GNUSync</h3>
+                  <h3 className="text-base font-semibold">{t("settings.uninstall_modal_title")}</h3>
                   <p className="text-xs text-black/65 dark:text-white/65 mt-0.5">
-                    Ejecutará <code className="font-mono">appimage-setup --uninstall</code> para quitar el programa de <code>~/AppImages</code>, el menú, el ícono y el inicio automático.
+                    {t("settings.uninstall_modal_desc_1")}{" "}
+                    <code className="font-mono">appimage-setup --uninstall</code>{" "}
+                    {t("settings.uninstall_modal_desc_2")} <code>~/AppImages</code>
+                    {t("settings.uninstall_modal_desc_3")}
                   </p>
                 </div>
               </div>
@@ -958,7 +1004,7 @@ export function SettingsView({
                 type="button"
                 disabled={setupBusy}
                 onClick={() => setShowUninstallModal(false)}
-                aria-label="Cerrar"
+                aria-label={t("common.close")}
                 className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
               >
                 <X className="w-4 h-4" />
@@ -967,16 +1013,18 @@ export function SettingsView({
 
             <div className="rounded-xl bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.06] dark:border-white/[0.08] p-3.5 space-y-2 text-xs">
               <p className="font-semibold text-black/85 dark:text-white/90">
-                ¿Deseás eliminar también todos los datos de la aplicación?
+                {t("settings.uninstall_wipe_question")}
               </p>
               <p className="text-[0.6875rem] text-black/65 dark:text-white/65">
-                Esto incluye configuración, tokens locales, historial, caché, secreto del llavero y papelera de recuperación (tus carpetas sincronizadas y archivos en Google Drive <strong>nunca</strong> se tocan):
+                {t("settings.uninstall_wipe_desc_1")}{" "}
+                <strong>{t("settings.uninstall_wipe_desc_never")}</strong>{" "}
+                {t("settings.uninstall_wipe_desc_2")}
               </p>
 
               {loadingUninstallPreview ? (
                 <div className="flex items-center gap-2 text-[0.6875rem] text-black/60 dark:text-white/60 py-1">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  Buscando directorios de datos de GNUSync…
+                  {t("settings.uninstall_scanning")}
                 </div>
               ) : uninstallDataPaths.length > 0 ? (
                 <ul className="space-y-1 font-mono text-[0.6875rem] text-black/75 dark:text-white/75 max-h-36 overflow-y-auto pt-1 select-text">
@@ -994,7 +1042,7 @@ export function SettingsView({
                 </ul>
               ) : (
                 <p className="text-[0.6875rem] text-black/60 dark:text-white/60 italic">
-                  No se detectaron directorios de datos adicionales.
+                  {t("settings.uninstall_no_data")}
                 </p>
               )}
             </div>
@@ -1006,7 +1054,7 @@ export function SettingsView({
                 onClick={() => setShowUninstallModal(false)}
                 className="icloud-btn-secondary text-xs"
               >
-                Cancelar
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -1017,7 +1065,7 @@ export function SettingsView({
                 {uninstallMode === "keep" ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : null}
-                Desinstalar y conservar datos
+                {t("settings.uninstall_keep_btn")}
               </button>
               <button
                 type="button"
@@ -1030,7 +1078,7 @@ export function SettingsView({
                 ) : (
                   <Trash2 className="w-3.5 h-3.5" />
                 )}
-                Desinstalar y borrar todos los datos
+                {t("settings.uninstall_wipe_btn")}
               </button>
             </div>
           </div>

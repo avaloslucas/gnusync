@@ -3,7 +3,7 @@ pub mod engine;
 pub mod safety;
 pub mod watcher;
 
-use crate::config::{save_config_atomic, AppConfig, AppPaths, GlobalSettings, SyncMode, SyncPair};
+use crate::config::{save_config_atomic, AppConfig, AppLanguage, AppPaths, GlobalSettings, SyncMode, SyncPair};
 use crate::db::{ActivityEntry, HistoryDb};
 use crate::error::{classify_rclone_error, ErrorCode, StructuredError};
 use crate::rclone::auth::OAuthTokenCoordinator;
@@ -60,6 +60,7 @@ struct ContextPolicy {
     pause_on_metered: bool,
     pause_on_low_battery: bool,
     low_battery_threshold: u8,
+    language: AppLanguage,
 }
 
 impl From<&GlobalSettings> for ContextPolicy {
@@ -68,6 +69,7 @@ impl From<&GlobalSettings> for ContextPolicy {
             pause_on_metered: s.pause_on_metered,
             pause_on_low_battery: s.pause_on_low_battery,
             low_battery_threshold: s.low_battery_threshold,
+            language: s.language,
         }
     }
 }
@@ -81,6 +83,8 @@ pub struct PairSyncMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalSyncSnapshot {
+    #[serde(default)]
+    pub language: AppLanguage,
     pub global_paused: bool,
     pub paused_until: Option<String>,
     pub context_paused_reason: Option<String>,
@@ -796,19 +800,38 @@ impl SyncCoordinator {
         inner: &CoordinatorInner,
         policy: ContextPolicy,
     ) -> Option<String> {
+        let is_en = policy.language == AppLanguage::En;
         if inner.context.sleeping {
-            return Some("Equipo en suspensión".into());
+            return Some(
+                if is_en {
+                    "System sleeping"
+                } else {
+                    "Equipo en suspensión"
+                }
+                .into(),
+            );
         }
         if inner.context_override_active {
             return None;
         }
         if policy.pause_on_metered && inner.context.on_metered_network {
-            return Some("Pausado por red medida (hotspot/datos móviles)".into());
+            return Some(
+                if is_en {
+                    "Paused on metered network (hotspot/mobile data)"
+                } else {
+                    "Pausado por red medida (hotspot/datos móviles)"
+                }
+                .into(),
+            );
         }
         if policy.pause_on_low_battery && inner.context.on_battery {
             if let Some(pct) = inner.context.battery_percentage {
                 if pct <= policy.low_battery_threshold {
-                    return Some(format!("Pausado por batería baja ({pct}%)"));
+                    return Some(if is_en {
+                        format!("Paused due to low battery ({pct}%)")
+                    } else {
+                        format!("Pausado por batería baja ({pct}%)")
+                    });
                 }
             }
         }
@@ -894,6 +917,7 @@ impl SyncCoordinator {
         .unwrap_or_else(|_| (0, Vec::new()));
 
         GlobalSyncSnapshot {
+            language: policy.language,
             global_paused,
             paused_until,
             context_paused_reason: context_reason,
