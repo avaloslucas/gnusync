@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# appimage-setup: Instala y desinstala archivos .AppImage en el menú del sistema
+# appimage-setup: Instala, actualiza desde GitHub Releases y desinstala archivos .AppImage
 # - Guarda los archivos .AppImage en /home/$USER/AppImages/ (o $APPIMAGE_DIR)
 # - Crea entradas .desktop en ~/.local/share/applications/ usando solo el nombre limpio de la app
 # - Extrae e instala el icono en ~/.local/share/icons/appimage-setup/
+# - Permite instalar/actualizar directamente desde GitHub Releases con verificación SHA-256
+#   y limpieza automática de versiones .AppImage anteriores en $APPIMAGE_DIR
 # - Permite desinstalar limpiamente borrando la .AppImage, el .desktop, el icono y,
 #   previa confirmación, los archivos de configuración, caché y temporales de la app
 
@@ -18,9 +20,13 @@ ICONS_DIR="$XDG_DATA_HOME_DIR/icons/appimage-setup"
 DESKTOP_PREFIX="appimage-setup-"
 
 TMP_DIR=""
+GH_TMP_DIR=""
 cleanup() {
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR"
+  fi
+  if [[ -n "$GH_TMP_DIR" && -d "$GH_TMP_DIR" ]]; then
+    rm -rf "$GH_TMP_DIR"
   fi
 }
 trap cleanup EXIT
@@ -29,27 +35,35 @@ usage() {
   cat <<EOF
 Uso:
   appimage-setup --install <archivo.AppImage> [--move] [--name <Nombre>]
-  appimage-setup --uninstall [nombre | archivo | ruta]
+  appimage-setup --install-github <usuario/repo> [--name <Nombre>]
+  appimage-setup --update <usuario/repo> [--name <Nombre>]
+  appimage-setup --uninstall [número | nombre | archivo | ruta]
   appimage-setup --list
   appimage-setup --help
 
 Opciones:
-  --install <ruta>      Instala un .AppImage en $APPIMAGE_DIR y lo agrega al menú del sistema
-                        con solo el nombre limpio de la aplicación (ej: GNUSync).
-  --move, -m            Con --install, mueve el .AppImage en lugar de copiarlo.
-  --name <Nombre>       Con --install, fuerza un nombre específico para el menú.
-  --uninstall [objetivo]
-                        Desinstala un .AppImage: elimina su entrada del menú, su icono,
-                        borra el archivo .AppImage de $APPIMAGE_DIR y pregunta antes de
-                        borrar sus archivos de configuración, caché y temporales.
-                        Si no se indica objetivo, muestra una lista interactiva.
-  --list, -l            Lista los AppImages instalados.
-  --help, -h            Muestra esta ayuda.
+  --install <ruta>              Instala un .AppImage local en $APPIMAGE_DIR y lo agrega al menú
+                                del sistema con solo el nombre limpio de la aplicación (ej: GNUSync).
+  --move, -m                    Con --install, mueve el .AppImage en lugar de copiarlo.
+  --name <Nombre>               Fuerza un nombre específico para el menú del sistema.
+  --install-github <user/repo>  Descarga el último release .AppImage desde GitHub Releases,
+                                verifica su SHA-256 (si existe) y lo instala.
+  --update <user/repo>          Comprueba y descarga el último release desde GitHub Releases,
+                                reemplazando y limpiando versiones .AppImage anteriores.
+  --uninstall [objetivo]        Desinstala un .AppImage: elimina su entrada del menú, su icono,
+                                borra el archivo .AppImage de $APPIMAGE_DIR y pregunta antes de
+                                borrar sus archivos de configuración, caché y temporales.
+                                Si no se indica objetivo, muestra una lista interactiva.
+  --list, -l                    Lista los AppImages instalados.
+  --help, -h                    Muestra esta ayuda.
 
 Ejemplos:
-  appimage-setup --install ./GNUSync-amd.appimage
+  appimage-setup --install ./GNUSync_0.1.7_amd64.AppImage
   appimage-setup --install ~/Descargas/MiApp-1.2.0-x86_64.AppImage --move
+  appimage-setup --install-github avaloslucas/gnusync --name "GNUSync"
+  appimage-setup --update avaloslucas/popupclip --name "PopupClip"
   appimage-setup --uninstall GNUSync
+  appimage-setup --uninstall 2
   appimage-setup --uninstall
 EOF
 }
@@ -135,18 +149,19 @@ desktop_get_key() {
   local file="$1"
   local key="$2"
   awk -v k="$key" '
-    /^\[Desktop Entry\]/ { in_entry=1; next }
-    /^\[/ { in_entry=0 }
+    NR == 1 { sub(/^\xef\xbb\xbf/, "") }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*\[Desktop Entry\][[:space:]]*$/ { in_entry=1; next }
+    /^[[:space:]]*\[[^]]+\][[:space:]]*$/ { in_entry=0; next }
     in_entry && index($0, k "=") == 1 {
       val = substr($0, length(k) + 2)
-      sub(/\r$/, "", val)
       print val
       exit
     }
   ' "$file"
 }
 
-extract_exec_bin() {
+extract_exec_path() {
   local exec_val="$1"
   local first_tok=""
   if [[ "$exec_val" =~ ^\"([^\"]+)\" ]]; then
@@ -154,7 +169,13 @@ extract_exec_bin() {
   else
     first_tok="${exec_val%% *}"
   fi
-  basename "$first_tok" 2>/dev/null || true
+  printf '%s' "$first_tok"
+}
+
+extract_exec_bin() {
+  local exec_path
+  exec_path="$(extract_exec_path "$1")"
+  [[ -n "$exec_path" ]] && basename "$exec_path" 2>/dev/null || true
 }
 
 join_unique_csv() {
@@ -421,21 +442,27 @@ rewrite_desktop_file() {
   }
 
   {
-    local line
+    local line trimmed
+    local first_line=1
     while IFS= read -r line || [[ -n "$line" ]]; do
+      if (( first_line == 1 )); then
+        line="${line#$'\xef\xbb\xbf'}"
+        first_line=0
+      fi
       line="${line%$'\r'}"
+      trimmed="$(printf '%s' "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
 
-      if [[ "$line" =~ ^\[.*\]$ ]]; then
+      if [[ "$trimmed" =~ ^\[[^]]+\]$ ]]; then
         if (( in_entry == 1 )); then
           write_entry_extras
         fi
-        section="$line"
+        section="$trimmed"
         if [[ "$section" == "[Desktop Entry]" ]]; then
           in_entry=1
         else
           in_entry=0
         fi
-        printf '%s\n' "$line"
+        printf '%s\n' "$section"
         continue
       fi
 
@@ -501,6 +528,9 @@ rewrite_desktop_file() {
     done < "$src_desktop"
 
     if (( in_entry == 1 )); then
+      write_entry_extras
+    elif (( metadata_written == 0 )); then
+      printf '[Desktop Entry]\n'
       write_entry_extras
     fi
   } > "$dst_desktop"
@@ -616,6 +646,15 @@ cmd_install() {
   slug="$(slugify "$final_name")"
   local dest_desktop="$APPS_DIR/${DESKTOP_PREFIX}${slug}.desktop"
 
+  # Si ya existía una versión anterior registrada bajo el mismo slug, recordar su .AppImage para limpiarlo
+  local prev_appimage=""
+  if [[ -f "$dest_desktop" ]]; then
+    prev_appimage="$(desktop_get_key "$dest_desktop" "X-AppImage-Setup-File")"
+    if [[ -z "$prev_appimage" ]]; then
+      prev_appimage="$(desktop_get_key "$dest_desktop" "X-AppImage-Setup-Path")"
+    fi
+  fi
+
   # Identificadores útiles para localizar configuración, caché y temporales al desinstalar
   local cleaned_file_name
   cleaned_file_name="$(clean_app_name "$filename")"
@@ -645,6 +684,17 @@ cmd_install() {
     generate_fallback_desktop "$dest_desktop" "$dest_appimage" "$dest_icon" "$final_name" "$app_ids_csv"
   fi
 
+  # Limpiar versión .AppImage anterior en $APPIMAGE_DIR si cambió el nombre del archivo (ej. v1.4.0 -> v1.5.0)
+  if [[ -n "$prev_appimage" ]]; then
+    local appdir_real prev_real
+    appdir_real="$(realpath -m "$APPIMAGE_DIR")"
+    prev_real="$(realpath -m "$prev_appimage")"
+    if [[ "$prev_real" != "$dest_real" && -f "$prev_real" && "$prev_real" == "$appdir_real/"* ]]; then
+      rm -f "$prev_real"
+      info "Versión anterior eliminada: $(basename "$prev_real")"
+    fi
+  fi
+
   refresh_desktop_caches
 
   echo ""
@@ -657,15 +707,206 @@ cmd_install() {
   fi
 }
 
+cmd_github_install() {
+  local repo="$1"
+  local custom_name="$2"
+
+  [[ -n "$repo" ]] || die "Debes indicar el repositorio GitHub (usuario/repo). Ejemplo: appimage-setup --install-github avaloslucas/gnusync"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "Repositorio GitHub inválido (esperado usuario/repo): $repo"
+  command -v curl >/dev/null 2>&1 || die "Se requiere 'curl' para descargar desde GitHub Releases."
+
+  local py_cmd="python3"
+  if [[ -n "${APPIMAGE_SETUP_PYTHON:-}" && -x "${APPIMAGE_SETUP_PYTHON:-}" ]]; then
+    py_cmd="$APPIMAGE_SETUP_PYTHON"
+  elif [[ -n "${TRADUCTOR_PYTHON:-}" && -x "${TRADUCTOR_PYTHON:-}" ]]; then
+    py_cmd="$TRADUCTOR_PYTHON"
+  fi
+  command -v "$py_cmd" >/dev/null 2>&1 || die "Se requiere 'python3' para analizar los metadatos de GitHub Releases."
+
+  local api_url="https://api.github.com/repos/${repo}/releases/latest"
+  info "Consultando último release en GitHub: $repo ..."
+
+  GH_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appimage-setup-gh.XXXXXX")"
+  local json_file="$GH_TMP_DIR/release.json"
+  curl -fsSL \
+    --proto '=https' --tlsv1.2 \
+    -H "Accept: application/vnd.github+json" \
+    -H "User-Agent: appimage-setup" \
+    "$api_url" -o "$json_file" \
+    || die "No se pudo consultar $api_url (verifica que el repositorio y un release público existan)."
+
+  local host_arch
+  host_arch="$(uname -m)"
+
+  local parsed
+  parsed="$("$py_cmd" - "$json_file" "$repo" "$host_arch" <<'PY'
+import json, sys
+
+release_path, repo, arch = sys.argv[1], sys.argv[2], sys.argv[3].lower()
+data = json.load(open(release_path, encoding="utf-8"))
+tag = str(data.get("tag_name") or "").strip()
+assets = data.get("assets") or []
+
+is_arm = arch in ("aarch64", "arm64")
+want_tokens = ("arm64", "aarch64") if is_arm else ("x86_64", "amd64", "x64")
+avoid_tokens = ("x86_64", "amd64", "x64") if is_arm else ("arm64", "aarch64")
+
+scored = []
+for a in assets:
+    name = str(a.get("name") or "")
+    low = name.lower()
+    if not low.endswith(".appimage"):
+        continue
+    score = 10
+    if any(t in low for t in want_tokens):
+        score += 50
+    if any(t in low for t in avoid_tokens):
+        score -= 100
+    if score > 0:
+        scored.append((score, a))
+
+if not scored:
+    sys.exit(2)
+
+scored.sort(key=lambda item: item[0], reverse=True)
+app = scored[0][1]
+app_name = str(app["name"])
+app_low = app_name.lower()
+
+sha = next((a for a in assets if str(a.get("name") or "").lower() == app_low + ".sha256"), None)
+if sha is None:
+    sha = next((a for a in assets if str(a.get("name") or "").lower() in ("sha256sums", "sha256sums.txt")), None)
+
+def trusted(url: str) -> bool:
+    u = (url or "").strip().lower()
+    prefix = f"https://github.com/{repo.lower()}/releases/download/"
+    return (
+        u.startswith(prefix)
+        or u.startswith("https://objects.githubusercontent.com/")
+        or u.startswith("https://release-assets.githubusercontent.com/")
+        or u.startswith("https://github-releases.githubusercontent.com/")
+    )
+
+app_url = str(app.get("browser_download_url") or "")
+sha_url = str(sha.get("browser_download_url") or "") if sha else ""
+if not trusted(app_url):
+    sys.exit(3)
+if sha_url and not trusted(sha_url):
+    sys.exit(3)
+
+print(tag)
+print(app_name)
+print(app_url)
+print(sha_url)
+PY
+  )" || {
+    local rc=$?
+    if (( rc == 3 )); then
+      die "URL de descarga no permitida por seguridad en el release de $repo."
+    fi
+    die "No se encontró ningún archivo .AppImage compatible ($host_arch) en el último release de $repo."
+  }
+
+  local tag asset_name app_url sha_url
+  tag="$(printf '%s\n' "$parsed" | sed -n '1p')"
+  asset_name="$(printf '%s\n' "$parsed" | sed -n '2p')"
+  app_url="$(printf '%s\n' "$parsed" | sed -n '3p')"
+  sha_url="$(printf '%s\n' "$parsed" | sed -n '4p')"
+
+  local dl_file="$GH_TMP_DIR/$asset_name"
+  info "Descargando $asset_name (${tag:-latest})..."
+  curl -fSL --proto '=https' --tlsv1.2 -H "User-Agent: appimage-setup" "$app_url" -o "$dl_file" \
+    || die "Falló la descarga de $asset_name desde GitHub Releases."
+
+  # Verificar cabecera ELF válida
+  "$py_cmd" - "$dl_file" <<'PY' || die "El archivo descargado '$asset_name' no es un binario AppImage/ELF válido."
+import sys
+with open(sys.argv[1], "rb") as fh:
+    magic = fh.read(4)
+if magic != b"\x7fELF":
+    sys.exit(1)
+PY
+
+  # Verificación SHA-256 fail-closed cuando el release incluye archivo .sha256 o SHA256SUMS
+  if [[ -n "$sha_url" ]]; then
+    local sha_file="$GH_TMP_DIR/checksum.sha256"
+    info "Descargando y verificando integridad SHA-256..."
+    curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: appimage-setup" "$sha_url" -o "$sha_file" \
+      || die "No se pudo descargar el manifiesto SHA-256 oficial del release."
+
+    "$py_cmd" - "$dl_file" "$sha_file" "$asset_name" <<'PY' || die "Error de verificación SHA-256 en $asset_name."
+import hashlib, pathlib, re, sys
+
+dl_path, sha_path, target_name = sys.argv[1], sys.argv[2], sys.argv[3].lower()
+expected = None
+single = None
+valid_lines = 0
+for raw in pathlib.Path(sha_path).read_text(encoding="utf-8", errors="replace").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    valid_lines += 1
+    parts = line.split()
+    if not parts or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+        continue
+    if len(parts) >= 2:
+        fname = pathlib.Path(parts[1].lstrip("*").lower()).name
+        if fname == target_name:
+            expected = parts[0].lower()
+            break
+    elif single is None:
+        single = parts[0].lower()
+
+if expected is None and valid_lines == 1:
+    expected = single
+if expected is None:
+    print(f"[appimage-setup] ERROR: No se encontró hash SHA-256 para {target_name}", file=sys.stderr)
+    sys.exit(1)
+
+h = hashlib.sha256()
+with open(dl_path, "rb") as fh:
+    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+        h.update(chunk)
+actual = h.hexdigest().lower()
+if actual != expected:
+    print(f"[appimage-setup] ERROR: SHA-256 no coincide (esperado {expected}, obtenido {actual})", file=sys.stderr)
+    sys.exit(1)
+PY
+    info "Integridad SHA-256 verificada correctamente."
+  fi
+
+  cmd_install "$dl_file" 1 "$custom_name"
+}
+
 # Recopila entradas instaladas (gestionadas por appimage-setup + .AppImage sueltos en $APPIMAGE_DIR)
 # Salida por línea: <desktop_file>|<appimage_file>|<icon_file>|<display_name>|<slug>|<app_ids_csv>
 collect_installed_entries() {
+  local desktop_dfs=()
+  local desktop_afs=()
+  local desktop_ics=()
+  local desktop_dns=()
+  local desktop_sls=()
+  local desktop_ids=()
   local seen_files=()
-  local df appfile iconfile dname slug appids
+  local df appfile exec_path exec_real iconfile dname slug appids appdir_real
+
+  appdir_real="$(realpath -m "$APPIMAGE_DIR")"
 
   shopt -s nullglob
   for df in "$APPS_DIR/${DESKTOP_PREFIX}"*.desktop; do
     appfile="$(desktop_get_key "$df" "X-AppImage-Setup-File")"
+    if [[ -z "$appfile" ]]; then
+      appfile="$(desktop_get_key "$df" "X-AppImage-Setup-Path")"
+    fi
+    if [[ -z "$appfile" ]]; then
+      exec_path="$(extract_exec_path "$(desktop_get_key "$df" "Exec")")"
+      if [[ -n "$exec_path" ]]; then
+        exec_real="$(realpath -m "$exec_path" 2>/dev/null || true)"
+        if [[ "$exec_real" == "$appdir_real/"* ]] || [[ "$(to_lower "$exec_path")" == *.appimage ]]; then
+          appfile="$exec_path"
+        fi
+      fi
+    fi
     iconfile="$(desktop_get_key "$df" "X-AppImage-Setup-Icon")"
     dname="$(desktop_get_key "$df" "Name")"
     appids="$(desktop_get_key "$df" "X-AppImage-Setup-AppIds")"
@@ -676,11 +917,17 @@ collect_installed_entries() {
     if [[ -n "$appfile" ]]; then
       seen_files+=("$(realpath -m "$appfile")")
     fi
-    printf '%s|%s|%s|%s|%s|%s\n' "$df" "$appfile" "$iconfile" "$dname" "$slug" "$appids"
+    desktop_dfs+=("$df")
+    desktop_afs+=("$appfile")
+    desktop_ics+=("$iconfile")
+    desktop_dns+=("$dname")
+    desktop_sls+=("$slug")
+    desktop_ids+=("$appids")
   done
 
+  local standalone_lines=()
   if [[ -d "$APPIMAGE_DIR" ]]; then
-    local f f_real fname already clean_n s
+    local f f_real fname already clean_n f_slug s idx merged
     for f in "$APPIMAGE_DIR"/*; do
       [[ -f "$f" ]] || continue
       fname="$(basename "$f")"
@@ -693,14 +940,47 @@ collect_installed_entries() {
           break
         fi
       done
-      if (( already == 0 )); then
-        clean_n="$(clean_app_name "$fname")"
-        slug="$(slugify "$clean_n")"
-        printf '|%s||%s|%s|%s\n' "$f" "$clean_n" "$slug" "$(join_unique_csv "$clean_n" "$slug")"
+      if (( already == 1 )); then
+        continue
+      fi
+
+      clean_n="$(clean_app_name "$fname")"
+      f_slug="$(slugify "$clean_n")"
+
+      # Si existe un .desktop con el mismo slug sin archivo asociado (o con archivo inexistente),
+      # unificarlo con este .AppImage en lugar de crear una entrada duplicada.
+      merged=0
+      for idx in "${!desktop_sls[@]}"; do
+        if [[ "${desktop_sls[$idx]}" == "$f_slug" ]] && [[ -z "${desktop_afs[$idx]}" || ! -f "${desktop_afs[$idx]}" ]]; then
+          desktop_afs[$idx]="$f"
+          seen_files+=("$f_real")
+          merged=1
+          break
+        fi
+      done
+
+      if (( merged == 0 )); then
+        standalone_lines+=("|$f||$clean_n|$f_slug|$(join_unique_csv "$clean_n" "$f_slug")")
       fi
     done
   fi
   shopt -u nullglob
+
+  local idx
+  for idx in "${!desktop_dfs[@]}"; do
+    printf '%s|%s|%s|%s|%s|%s\n' \
+      "${desktop_dfs[$idx]}" \
+      "${desktop_afs[$idx]}" \
+      "${desktop_ics[$idx]}" \
+      "${desktop_dns[$idx]}" \
+      "${desktop_sls[$idx]}" \
+      "${desktop_ids[$idx]}"
+  done
+
+  local line
+  for line in "${standalone_lines[@]:-}"; do
+    [[ -n "$line" ]] && printf '%s\n' "$line"
+  done
 }
 
 is_reserved_name() {
@@ -1015,7 +1295,39 @@ cmd_uninstall() {
     return 0
   fi
 
-  # Búsqueda de coincidencias exactas primero, luego parciales
+  # Selección directa por número del listado (--list)
+  if [[ "$target" =~ ^[0-9]+$ ]]; then
+    local target_num=$((10#$target))
+    if (( target_num >= 1 && target_num <= ${#entries[@]} )); then
+      local chosen="${entries[$((target_num - 1))]}"
+      local df af ic dn sl ids
+      IFS='|' read -r df af ic dn sl ids <<< "$chosen"
+      remove_entry "$df" "$af" "$ic" "$dn" "$sl" "$ids"
+      return 0
+    fi
+    # Solo continuar con búsqueda por nombre si existe una app con ese nombre/archivo exacto (ej. "2048")
+    local has_numeric_exact=0
+    local df af ic dn sl ids af_base dn_lower sl_lower
+    for line in "${entries[@]}"; do
+      IFS='|' read -r df af ic dn sl ids <<< "$line"
+      af_base=""
+      [[ -n "$af" ]] && af_base="$(to_lower "$(basename "$af")")"
+      dn_lower="$(to_lower "$dn")"
+      sl_lower="$(to_lower "$sl")"
+      if [[ "$target" == "$dn_lower" || "$target" == "$sl_lower" || "$target" == "$af_base" ]]; then
+        has_numeric_exact=1
+        break
+      fi
+    done
+    if (( has_numeric_exact == 0 )); then
+      die "Número inválido '$target'. Debe estar entre 1 y ${#entries[@]}. Usa 'appimage-setup --list' para ver los instalados."
+    fi
+  fi
+
+  # Búsqueda por prioridad:
+  # 1) Coincidencia directa por ruta exacta o nombre exacto de archivo (.AppImage o .desktop)
+  # 2) Coincidencia exacta por nombre de aplicación o slug
+  # 3) Coincidencia parcial
   local target_lower
   target_lower="$(to_lower "$target")"
   local target_base
@@ -1025,31 +1337,46 @@ cmd_uninstall() {
   local target_real=""
   target_real="$(realpath -m "$target" 2>/dev/null || true)"
 
-  local exact_matches=()
+  local direct_matches=()
+  local name_matches=()
   local partial_matches=()
-  local df af ic dn sl ids af_base dn_lower sl_lower af_real
+  local df af ic dn sl ids af_base df_base dn_lower sl_lower af_real df_real
 
   for line in "${entries[@]}"; do
     IFS='|' read -r df af ic dn sl ids <<< "$line"
-    af_base="$(to_lower "$(basename "${af:-}")")"
+    af_base=""
+    df_base=""
+    af_real=""
+    df_real=""
+    if [[ -n "$af" ]]; then
+      af_base="$(to_lower "$(basename "$af")")"
+      af_real="$(realpath -m "$af" 2>/dev/null || true)"
+    fi
+    if [[ -n "$df" ]]; then
+      df_base="$(to_lower "$(basename "$df")")"
+      df_real="$(realpath -m "$df" 2>/dev/null || true)"
+    fi
     dn_lower="$(to_lower "$dn")"
     sl_lower="$(to_lower "$sl")"
-    af_real="$(realpath -m "${af:-}" 2>/dev/null || true)"
 
-    if [[ -n "$target_real" && ( "$target_real" == "$af_real" || "$target_real" == "$df" ) ]] \
-      || [[ "$target_lower" == "$dn_lower" ]] \
+    if [[ -n "$target_real" && ( ( -n "$af_real" && "$target_real" == "$af_real" ) || ( -n "$df_real" && "$target_real" == "$df_real" ) ) ]] \
+      || [[ -n "$af_base" && "$target_base" == "$af_base" ]] \
+      || [[ -n "$df_base" && "$target_base" == "$df_base" ]]; then
+      direct_matches+=("$line")
+    elif [[ "$target_lower" == "$dn_lower" ]] \
       || [[ "$target_lower" == "$sl_lower" ]] \
-      || [[ "$target_slug" == "$sl_lower" ]] \
-      || [[ -n "$af_base" && "$target_base" == "$af_base" ]]; then
-      exact_matches+=("$line")
+      || [[ "$target_slug" == "$sl_lower" ]]; then
+      name_matches+=("$line")
     elif [[ "$dn_lower" == *"$target_lower"* || "$sl_lower" == *"$target_lower"* || "$af_base" == *"$target_lower"* ]]; then
       partial_matches+=("$line")
     fi
   done
 
   local matches=()
-  if (( ${#exact_matches[@]} > 0 )); then
-    matches=("${exact_matches[@]}")
+  if (( ${#direct_matches[@]} > 0 )); then
+    matches=("${direct_matches[@]}")
+  elif (( ${#name_matches[@]} > 0 )); then
+    matches=("${name_matches[@]}")
   else
     matches=("${partial_matches[@]}")
   fi
@@ -1085,7 +1412,7 @@ main() {
   while (( $# > 0 )); do
     case "$1" in
       --install)
-        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install o --uninstall)."
+        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install, --install-github, --update o --uninstall)."
         action="install"
         if (( $# >= 2 )) && [[ "$2" != -* ]]; then
           target="$2"
@@ -1093,12 +1420,30 @@ main() {
         fi
         ;;
       --install=*)
-        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install o --uninstall)."
+        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install, --install-github, --update o --uninstall)."
         action="install"
         target="${1#--install=}"
         ;;
+      --install-github|--update)
+        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install, --install-github, --update o --uninstall)."
+        action="github"
+        if (( $# >= 2 )) && [[ "$2" != -* ]]; then
+          target="$2"
+          shift
+        fi
+        ;;
+      --install-github=*)
+        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install, --install-github, --update o --uninstall)."
+        action="github"
+        target="${1#--install-github=}"
+        ;;
+      --update=*)
+        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install, --install-github, --update o --uninstall)."
+        action="github"
+        target="${1#--update=}"
+        ;;
       --uninstall)
-        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install o --uninstall)."
+        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install, --install-github, --update o --uninstall)."
         action="uninstall"
         if (( $# >= 2 )) && [[ "$2" != -* ]]; then
           target="$2"
@@ -1106,7 +1451,7 @@ main() {
         fi
         ;;
       --uninstall=*)
-        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install o --uninstall)."
+        [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install, --install-github, --update o --uninstall)."
         action="uninstall"
         target="${1#--uninstall=}"
         ;;
@@ -1146,6 +1491,9 @@ main() {
   case "$action" in
     install)
       cmd_install "$target" "$move_mode" "$custom_name"
+      ;;
+    github)
+      cmd_github_install "$target" "$custom_name"
       ;;
     uninstall)
       cmd_uninstall "$target"

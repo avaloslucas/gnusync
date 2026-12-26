@@ -7,6 +7,7 @@ Cliente de escritorio para Linux que ofrece **sincronización de Google Drive en
 ## Novedades de la última versión (v0.1.8)
 
 - **Interfaz y *system tray* bilingües (Español / English):** soporte completo de internacionalización (`src/i18n/` + `AppLanguage` en `config.rs`) con cambio instantáneo en todas las pantallas, modales, avisos y menú nativo del *system tray* (`tray.rs`), con preferencia persistente entre sesiones.
+- **Script `scripts/appimage-setup` actualizado:** incorpora instalación y actualización directa desde GitHub Releases (`--install-github` / `--update`) con verificación SHA-256 y limpieza automática de versiones `.AppImage` anteriores.
 
 ## Características principales
 
