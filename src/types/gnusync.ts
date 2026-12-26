@@ -236,6 +236,13 @@ export interface PairSyncMeta {
   skipped_excluded_count: number;
 }
 
+export interface ExcludedItemInfo {
+  rel_path: string;
+  is_dir: boolean;
+  rule: string;
+  source: string;
+}
+
 export interface GlobalSyncSnapshot {
   global_paused: boolean;
   paused_until: string | null;

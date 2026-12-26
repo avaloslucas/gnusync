@@ -27,6 +27,7 @@ import {
   Zap,
 } from "lucide-react";
 import { EditFolderModal } from "./EditFolderModal";
+import { ExcludedItemsModal } from "./ExcludedItemsModal";
 import { usePairLiveStats } from "../hooks/liveStatsStore";
 import type {
   FileSyncExplanation,
@@ -72,6 +73,7 @@ export function FoldersView({
   } | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [editingPair, setEditingPair] = useState<SyncPair | null>(null);
+  const [excludedModalPair, setExcludedModalPair] = useState<SyncPair | null>(null);
   const [busyPairKey, setBusyPairKey] = useState<string | null>(null);
   const [, setTimeTick] = useState(0);
 
@@ -326,6 +328,7 @@ export function FoldersView({
                 onOpenDriveWeb={safeOpenDriveWeb}
                 onReconnectOAuth={onOpenOAuthUpgrade}
                 onInspectWhy={() => handleInspectFile(pair)}
+                onShowExcluded={() => setExcludedModalPair(pair)}
                 onReviewSafety={() => {
                   if (rt?.pending_approval) {
                     onOpenSafetyApproval(pair.id);
@@ -353,6 +356,14 @@ export function FoldersView({
           showToast={showToast}
         />
       )}
+
+      {excludedModalPair && (
+        <ExcludedItemsModal
+          pair={excludedModalPair}
+          onClose={() => setExcludedModalPair(null)}
+          onOpenEditExcludes={() => setEditingPair(excludedModalPair)}
+        />
+      )}
     </div>
   );
 }
@@ -374,6 +385,7 @@ function PairCard({
   onOpenDriveWeb,
   onReconnectOAuth,
   onInspectWhy,
+  onShowExcluded,
   onReviewSafety,
   onRequestRemove,
   onCancelRemove,
@@ -395,6 +407,7 @@ function PairCard({
   onOpenDriveWeb: () => void;
   onReconnectOAuth: () => void;
   onInspectWhy: () => void;
+  onShowExcluded: () => void;
   onReviewSafety: () => void;
   onRequestRemove: () => void;
   onCancelRemove: () => void;
@@ -462,9 +475,14 @@ function PairCard({
                 </button>
               )}
               {pair.skipped_excluded_count > 0 && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[0.6875rem] bg-black/[0.05] dark:bg-white/[0.07] text-black/65 dark:text-white/65">
-                  {pair.skipped_excluded_count} omitidos por reglas
-                </span>
+                <button
+                  type="button"
+                  onClick={onShowExcluded}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[0.6875rem] bg-black/[0.06] hover:bg-black/[0.11] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-black/70 dark:text-white/75 transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
+                  title="Clic para ver qué archivos o carpetas fueron omitidos por tus reglas de exclusión"
+                >
+                  {pair.skipped_excluded_count} omitidos por reglas · Ver lista
+                </button>
               )}
               <button
                 type="button"

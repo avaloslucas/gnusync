@@ -23,9 +23,9 @@ use crate::rclone::remote::{
     create_remote_dir, get_drive_profile, list_remote_dirs, DriveProfile, RemoteDirEntry,
 };
 use crate::sync::safety::{
-    build_conflict_preview, normalize_path_for_compare, paths_overlap, resolve_conflict_on_disk,
-    restore_trash_item, ConflictPreview, ConflictResolutionChoice, FileSyncExplanation,
-    FilterEngine, PreSyncSummary,
+    build_conflict_preview, list_excluded_items_in_folder, normalize_path_for_compare,
+    paths_overlap, resolve_conflict_on_disk, restore_trash_item, ConflictPreview,
+    ConflictResolutionChoice, ExcludedItemInfo, FileSyncExplanation, FilterEngine, PreSyncSummary,
 };
 use crate::sync::{GlobalSyncSnapshot, PauseDurationOption, SyncCoordinator, UiEventSink};
 use crate::system::dbus::{has_status_notifier_watcher, spawn_system_monitor};
@@ -711,6 +711,32 @@ async fn inspect_why_not_synced(
 }
 
 #[tauri::command]
+async fn list_excluded_items(
+    state: State<'_, AppState>,
+    pair_id: String,
+) -> Result<Vec<ExcludedItemInfo>, String> {
+    let (local_path, engine) = {
+        let cfg = state.coordinator.config.read().await;
+        let pair = cfg
+            .pairs
+            .iter()
+            .find(|p| p.id == pair_id)
+            .ok_or_else(|| "Carpeta no encontrada".to_string())?;
+        let engine = FilterEngine::compile_for_pair(
+            &state.coordinator.paths,
+            pair,
+            &cfg.settings.global_excludes,
+        );
+        (std::path::PathBuf::from(&pair.local_path), engine)
+    };
+
+    tokio::task::spawn_blocking(move || list_excluded_items_in_folder(&local_path, &engine, 500))
+        .await
+        .map_err(|e| format!("Error listando elementos excluidos: {e}"))?
+        .map_err(|r| r.human_message())
+}
+
+#[tauri::command]
 async fn list_activity(
     state: State<'_, AppState>,
     limit: usize,
@@ -1087,6 +1113,34 @@ pub fn run() {
             let handle = app.handle().clone();
             let sink: Arc<dyn UiEventSink> = Arc::new(TauriUiSink { app: handle.clone() });
 
+            // En GTK3 sobre Wayland, `xdg_toplevel.set_app_id` usa `g_get_prgname()` (que `gtk::init()`
+            // deja como "gnusync" en lugar de "org.gnusync.app"). Fijarlo aquí —ANTES de crear y mostrar
+            // la ventana principal (`"create": false` en tauri.conf.json)— garantiza que Ubuntu Dash,
+            // GNOME Shell y Alt+Tab asocien la ventana con `org.gnusync.app.desktop` / `StartupWMClass`.
+            #[cfg(target_os = "linux")]
+            unsafe {
+                extern "C" {
+                    fn g_set_prgname(prgname: *const std::ffi::c_char);
+                    fn g_set_application_name(application_name: *const std::ffi::c_char);
+                    fn gdk_set_program_class(program_class: *const std::ffi::c_char);
+                    fn gtk_window_set_default_icon_name(name: *const std::ffi::c_char);
+                }
+                let app_id = std::ffi::CStr::from_bytes_with_nul_unchecked(b"org.gnusync.app\0");
+                let app_name = std::ffi::CStr::from_bytes_with_nul_unchecked(b"GNUSync\0");
+                g_set_prgname(app_id.as_ptr());
+                g_set_application_name(app_name.as_ptr());
+                gdk_set_program_class(app_id.as_ptr());
+                gtk_window_set_default_icon_name(app_id.as_ptr());
+            }
+
+            // Crear la ventana principal AHORA (con prgname/WM_CLASS e ícono GTK ya configurados)
+            if app.get_webview_window("main").is_none() {
+                if let Some(win_cfg) = app.config().app.windows.first() {
+                    let _ = tauri::WebviewWindowBuilder::from_config(app.handle(), win_cfg)
+                        .and_then(|b| b.build());
+                }
+            }
+
             // Fijar ícono de ventana (_NET_WM_ICON en X11 y fallback GTK) antes de mostrarla
             if let Some(win) = app.get_webview_window("main") {
                 if let Ok(win_icon) =
@@ -1199,6 +1253,7 @@ pub fn run() {
             safe_merge_safety_block,
             cancel_safety_block,
             inspect_why_not_synced,
+            list_excluded_items,
             list_activity,
             list_conflicts,
             preview_conflict,

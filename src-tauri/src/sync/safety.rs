@@ -26,6 +26,14 @@ pub struct FileSyncExplanation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExcludedItemInfo {
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub rule: String,
+    pub source: String, // "internal" | "global" | "folder"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreSyncSummary {
     pub pair_id: String,
     pub creates: usize,
@@ -527,6 +535,60 @@ pub fn inspect_local_folder(
     let (synced, excluded, dev_id, _) =
         inspect_local_folder_and_conflicts(local_path, filters, false)?;
     Ok((synced, excluded, dev_id))
+}
+
+/// Lista los archivos y carpetas omitidos por reglas de exclusión (con la regla exacta y su origen)
+/// usando el mismo recorrido `WalkDir` que `skipped_excluded_count` para que los números coincidan.
+pub fn list_excluded_items_in_folder(
+    local_path: &Path,
+    filters: &FilterEngine,
+    limit: usize,
+) -> Result<Vec<ExcludedItemInfo>, SanityBlockReason> {
+    let meta = fs::metadata(local_path)
+        .map_err(|_| SanityBlockReason::LocalMissing(local_path.to_string_lossy().to_string()))?;
+    if !meta.is_dir() {
+        return Err(SanityBlockReason::LocalMissing(
+            local_path.to_string_lossy().to_string(),
+        ));
+    }
+
+    let max_items = limit.clamp(1, 2000);
+    let mut items = Vec::new();
+    let mut it = WalkDir::new(local_path).same_file_system(true).into_iter();
+    while let Some(entry_res) = it.next() {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if entry.path() == local_path {
+            continue;
+        }
+        let is_dir = entry.file_type().is_dir();
+        let rel = entry.path().strip_prefix(local_path).unwrap_or(entry.path());
+        if filters.is_excluded_entry(rel, is_dir) {
+            if items.len() < max_items {
+                let (rule, source) = filters
+                    .matching_rule(rel)
+                    .map(|r| (r.pattern, r.source))
+                    .unwrap_or_else(|| ("exclusión".into(), "global".into()));
+                items.push(ExcludedItemInfo {
+                    rel_path: rel.to_string_lossy().to_string(),
+                    is_dir,
+                    rule,
+                    source,
+                });
+            }
+            if is_dir {
+                it.skip_current_dir();
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()))
+    });
+    Ok(items)
 }
 
 /// Capa 2 — Disyuntor contra carpetas vaciadas súbitamente o discos externos desmontados.
@@ -1583,5 +1645,27 @@ mod tests {
             .expect("debe crear PendingSafetyApproval aprobable");
         assert!(!pending.is_circuit_breaker);
         assert_eq!(pending.delete_count, 2);
+    }
+
+    #[test]
+    fn list_excluded_items_matches_excluded_count_and_reports_rule() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("home");
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join(".bashrc"), "export X=1").unwrap();
+        fs::write(root.join("docs/reporte.pdf"), "pdf").unwrap();
+        fs::write(root.join("docs/debug.log"), "log").unwrap();
+
+        let engine = FilterEngine::compile(&[".git/**".into()], &[".*".into(), "*.log".into()]);
+        let (_, excluded_count, _) = inspect_local_folder(&root, &engine).unwrap();
+        let items = list_excluded_items_in_folder(&root, &engine, 100).unwrap();
+
+        assert_eq!(items.len() as u64, excluded_count);
+        assert!(items.iter().any(|i| i.rel_path == ".git" && i.is_dir));
+        assert!(items.iter().any(|i| i.rel_path == ".bashrc" && !i.is_dir && i.rule == ".*"));
+        assert!(items
+            .iter()
+            .any(|i| i.rel_path == "docs/debug.log" && i.rule == "*.log" && i.source == "folder"));
     }
 }
