@@ -222,12 +222,16 @@ fn select_checksum_asset<'a>(
 }
 
 fn is_trusted_github_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
     let expected_repo_prefix = format!(
-        "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/"
+        "https://github.com/{}/{}/releases/download/",
+        GITHUB_OWNER.to_ascii_lowercase(),
+        GITHUB_REPO.to_ascii_lowercase(),
     );
-    url.starts_with(&expected_repo_prefix)
-        || url.starts_with("https://objects.githubusercontent.com/")
-        || url.starts_with("https://release-assets.githubusercontent.com/")
+    lower.starts_with(&expected_repo_prefix)
+        || lower.starts_with("https://objects.githubusercontent.com/")
+        || lower.starts_with("https://release-assets.githubusercontent.com/")
+        || lower.starts_with("https://github-releases.githubusercontent.com/")
 }
 
 fn parse_expected_sha256(content: &str, target_filename: &str) -> Option<String> {
@@ -723,10 +727,19 @@ mod tests {
             Some(hash.to_string())
         );
         assert!(is_trusted_github_url(
-            "https://github.com/avaloslucas/GNUSync/releases/download/v0.1.4/GNUSync_0.1.4_amd64.AppImage"
+            "https://github.com/avaloslucas/GNUSync/releases/download/v0.1.5/GNUSync_0.1.5_amd64.AppImage"
+        ));
+        assert!(is_trusted_github_url(
+            "https://github.com/avaloslucas/gnusync/releases/download/v0.1.5/GNUSync_0.1.5_amd64.AppImage"
+        ));
+        assert!(is_trusted_github_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/12345"
         ));
         assert!(!is_trusted_github_url(
-            "https://evil.example.com/GNUSync_0.1.4_amd64.AppImage"
+            "https://github.com/attacker/gnusync/releases/download/v0.1.5/GNUSync_0.1.5_amd64.AppImage"
+        ));
+        assert!(!is_trusted_github_url(
+            "https://evil.example.com/GNUSync_0.1.5_amd64.AppImage"
         ));
     }
 }

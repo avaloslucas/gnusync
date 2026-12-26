@@ -1,6 +1,6 @@
 [package]
 name = "gnusync"
-version = "0.1.5"
+version = "0.1.7"
 description = "GNUSync — Sincronización de Google Drive en tiempo real estilo iCloud para Linux"
 authors = ["GNUSync"]
 edition = "2021"

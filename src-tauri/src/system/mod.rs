@@ -36,11 +36,15 @@ pub fn shared_updater_http_client() -> &'static reqwest::Client {
                 return attempt.error("Demasiadas redirecciones al descargar la actualización");
             }
             let url = attempt.url();
-            let is_https = url.scheme() == "https";
-            let host = url.host_str().unwrap_or("");
-            let trusted_host = host == "github.com"
-                || host == "objects.githubusercontent.com"
-                || host == "release-assets.githubusercontent.com";
+            let is_https = url.scheme().eq_ignore_ascii_case("https");
+            let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+            let trusted_host = matches!(
+                host.as_str(),
+                "github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            );
             if is_https && trusted_host {
                 attempt.follow()
             } else {

@@ -1,15 +1,14 @@
-# GNUSync (v0.1.5)
+# GNUSync (v0.1.7)
 
 Cliente de escritorio para Linux que ofrece **sincronización de Google Drive en tiempo real al estilo iCloud**, empaquetado como `.AppImage` autocontenido. Construido con **Rust + Tauri v2**, **React + TypeScript + Tailwind CSS** y sidecar oficial de **rclone**.
 
-📦 **Descargar `.AppImage` para Linux:** [Último Release (v0.1.5)](https://github.com/avaloslucas/gnusync/releases/latest)
+📦 **Descargar `.AppImage` para Linux:** [Último Release (v0.1.7)](https://github.com/avaloslucas/gnusync/releases/latest)
 
-## Novedades de la última versión (v0.1.5)
+## Novedades de la última versión (v0.1.7)
 
-- **Auto-actualizador integrado desde GitHub Releases:** búsqueda automática y manual de nuevas versiones con modal interactivo (`UpdateModal`), descarga en streaming con barra de progreso, política estricta de redirecciones HTTPS a dominios oficiales de GitHub, verificación criptográfica **SHA-256** (*fail-closed* con `.AppImage.sha256`), reinstalación automática con `appimage-setup` (o reemplazo atómico portable) y reinicio limpio.
-- **Eficiencia en segundo plano y arranque más rápido:** bucle reactivo sin despertares periódicos innecesarios en reposo, suspensión de actualizaciones a WebKitGTK/React cuando la ventana está oculta en el tray (sincronizando un único snapshot fresco al volver a mostrarla), cliente HTTP/TLS compartido, salida rápida de segundas instancias (<20 ms) y mejor tolerancia de *autostart* con `StatusNotifierWatcher` en GNOME/Plasma.
-- **Seguridad y robustez del motor:** protección anti-TOCTOU con reserva atómica al aprobar borrados masivos, consultas SQLite en `spawn_blocking`, limpieza y compactación automática de papelera/actividad/WAL, y mejoras en la integración con Google Drive API y el *poller* de cambios.
-- **Mejoras de interfaz y escalado:** ajustes de diseño y usabilidad en `Sidebar`, `SettingsView`, `FoldersView`, modales de carpetas y `useUiScale`.
+- **Menú persistente del *system tray* (`tray.rs`):** actualización *in-place* sin reconstruir el menú en cada evento, sanitización segura de texto (`&` y caracteres UTF-8 multibyte) y vista rápida de los últimos 3 archivos sincronizados con ícono de acción.
+- **Auto-actualizador más confiable:** validación insensible a mayúsculas/minúsculas para URLs de GitHub Releases (`GNUSync`/`gnusync`) y soporte para el host oficial `github-releases.githubusercontent.com` en redirecciones HTTPS.
+- **Notas de versión enriquecidas en el modal de actualización (`UpdateModal`):** renderizado formateado de títulos, listas, negritas y código inline, además de mejor ajuste de líneas largas en mensajes de error.
 
 ## Características principales
 
@@ -20,11 +19,11 @@ Cliente de escritorio para Linux que ofrece **sincronización de Google Drive en
 
 ## Instalación rápida (Linux `.AppImage`)
 
-1. Descargá `GNUSync_0.1.5_amd64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/gnusync/releases).
+1. Descargá `GNUSync_0.1.7_amd64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/gnusync/releases).
 2. Dale permisos de ejecución y ejecutalo:
    ```bash
-   chmod +x GNUSync_0.1.5_amd64.AppImage
-   ./GNUSync_0.1.5_amd64.AppImage
+   chmod +x GNUSync_0.1.7_amd64.AppImage
+   ./GNUSync_0.1.7_amd64.AppImage
    ```
    *(Podés integrarlo al menú de aplicaciones de Linux usando [appimage-setup](https://github.com/avaloslucas/appimage-setup)).*
 

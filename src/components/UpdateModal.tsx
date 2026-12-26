@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -142,9 +142,9 @@ export function UpdateModal({
           <div className="rounded-xl bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.06] dark:border-white/[0.08] p-3.5 space-y-1.5">
             <p className="text-xs font-semibold">{updateInfo.release_name}</p>
             {updateInfo.release_notes ? (
-              <pre className="text-xs text-black/75 dark:text-white/80 whitespace-pre-wrap font-sans leading-relaxed select-text max-h-48 overflow-y-auto">
-                {updateInfo.release_notes}
-              </pre>
+              <div className="text-xs text-black/75 dark:text-white/80 leading-relaxed select-text max-h-52 overflow-y-auto space-y-1.5 pr-1">
+                <ReleaseNotesBody notes={updateInfo.release_notes} />
+              </div>
             ) : (
               <p className="text-xs text-black/60 dark:text-white/60">
                 Nueva publicación disponible en GitHub (avaloslucas/GNUSync).
@@ -191,7 +191,7 @@ export function UpdateModal({
           )}
 
           {error && (
-            <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-700 dark:text-red-300 select-text">
+            <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-700 dark:text-red-300 select-text break-words [overflow-wrap:anywhere]">
               {error}
             </div>
           )}
@@ -250,5 +250,76 @@ export function UpdateModal({
         </div>
       </div>
     </div>
+  );
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g);
+  return tokens.map((tok, idx) => {
+    if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-black/90 dark:text-white/95">
+          {tok.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="px-1 py-0.5 rounded bg-black/[0.07] dark:bg-white/[0.1] font-mono text-[0.6875rem]"
+        >
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) {
+      return (
+        <em key={idx} className="italic">
+          {tok.slice(1, -1)}
+        </em>
+      );
+    }
+    return <Fragment key={idx}>{tok}</Fragment>;
+  });
+}
+
+function ReleaseNotesBody({ notes }: { notes: string }) {
+  const lines = notes.split(/\r?\n/);
+  return (
+    <>
+      {lines.map((raw, idx) => {
+        const line = raw.trim();
+        if (!line) return null;
+        if (line.startsWith("### ")) {
+          return (
+            <p key={idx} className="font-semibold text-black/90 dark:text-white/95 pt-1">
+              {renderInlineMarkdown(line.slice(4))}
+            </p>
+          );
+        }
+        if (line.startsWith("## ") || line.startsWith("# ")) {
+          const text = line.replace(/^#+\s+/, "");
+          return (
+            <p key={idx} className="font-semibold text-[0.8125rem] text-black/90 dark:text-white/95 pt-1">
+              {renderInlineMarkdown(text)}
+            </p>
+          );
+        }
+        if (line.startsWith("- ") || line.startsWith("* ")) {
+          return (
+            <div key={idx} className="flex items-start gap-2 pl-1">
+              <span className="text-[#007AFF] mt-0.5 shrink-0">•</span>
+              <span className="min-w-0 break-words">{renderInlineMarkdown(line.slice(2))}</span>
+            </div>
+          );
+        }
+        return (
+          <p key={idx} className="break-words">
+            {renderInlineMarkdown(line)}
+          </p>
+        );
+      })}
+    </>
   );
 }
