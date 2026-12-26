@@ -1,8 +1,15 @@
-# GNUSync
+# GNUSync (v0.1.2)
 
 Cliente de escritorio para Linux que ofrece **sincronización de Google Drive en tiempo real al estilo iCloud**, empaquetado como `.AppImage` autocontenido. Construido con **Rust + Tauri v2**, **React + TypeScript + Tailwind CSS** y sidecar oficial de **rclone**.
 
-📦 **Descargar `.AppImage` para Linux:** [Último Release](https://github.com/avaloslucas/gnusync/releases/latest)
+📦 **Descargar `.AppImage` para Linux:** [Último Release (v0.1.2)](https://github.com/avaloslucas/gnusync/releases/latest)
+
+## Novedades de la última versión (v0.1.2)
+
+- **Rendimiento y menor consumo en segundo plano:** límite de concurrencia de procesos `rclone` (máx. 2 en paralelo con cancelación limpia), chequeo pre-sync ultrarrápido (<1 ms), recorrido post-sync unificado en una sola pasada y suspensión de refrescos cuando la ventana está oculta en el *system tray* (con fallback inteligente en reposo).
+- **Seguridad y cifrado:** cifrado nativo de `rclone.conf` mediante contraseña maestra de 256 bits almacenada en GNOME Keyring / Secret Service, reconexión de sesión OAuth en 1 clic y limpieza automática de listados `bisync` al desconectar la cuenta.
+- **Escudo anti-borrado y conflictos:** detección más precisa de archivos `.conflict-*` (sin falsos positivos), desbloqueo seguro tras abortos por `--max-delete` e indexación de respaldos incluso ante errores o cancelaciones.
+- **Interfaz y usabilidad:** nuevo store reactivo de estadísticas en vivo, buscador y filtros en el Historial y la Papelera de Recuperación, re-evaluación inmediata de pausas contextuales (red medida / batería baja) y atajos de teclado (`Ctrl+1/2/3`, `Ctrl+N`, `Ctrl+S`, `Ctrl+0`).
 
 ## Características principales
 
