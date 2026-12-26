@@ -103,41 +103,58 @@ pub fn build_rclone_command(
 }
 
 /// Ejecuta un subcomando corto de rclone y retorna stdout sanitizado.
+/// Si falla por descifrado de configuración (p. ej. GNOME Keyring bloqueado al arranque),
+/// reintenta una vez tras `try_reload_from_keyring()`.
 pub async fn run_rclone_capture(
     paths: &AppPaths,
     secrets: &SecretManager,
     args: &[String],
 ) -> Result<String, RcloneError> {
-    let mut cmd = build_rclone_command(paths, secrets, args)?;
-    let output = cmd.output().await?;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let mut retried_keyring = false;
+    loop {
+        let mut cmd = build_rclone_command(paths, secrets, args)?;
+        let output = cmd.output().await?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
-    if output.status.success() {
-        return Ok(stdout);
+        if output.status.success() {
+            return Ok(stdout);
+        }
+
+        let pass_opt = secrets.config_passphrase();
+        let redact_list: Vec<&str> = pass_opt.as_deref().into_iter().collect();
+        let clean_err = parser::strip_ansi_codes(&sanitize_secrets(
+            if stderr.trim().is_empty() {
+                &stdout
+            } else {
+                &stderr
+            },
+            &redact_list,
+        ));
+
+        let lower = clean_err.to_lowercase();
+        if !retried_keyring
+            && (lower.contains("unable to decrypt")
+                || lower.contains("rclone_encrypt")
+                || lower.contains("bad password"))
+            && secrets.try_reload_from_keyring()
+        {
+            retried_keyring = true;
+            continue;
+        }
+
+        if parser::is_auth_expired_text(&clean_err) {
+            return Err(RcloneError::AuthExpired);
+        }
+        if parser::is_max_delete_text(&clean_err) {
+            return Err(RcloneError::MaxDeleteExceeded);
+        }
+
+        return Err(RcloneError::CommandFailed {
+            code: output.status.code(),
+            message: clean_err.trim().to_string(),
+        });
     }
-
-    let redact_list: Vec<&str> = secrets.config_passphrase().into_iter().collect();
-    let clean_err = parser::strip_ansi_codes(&sanitize_secrets(
-        if stderr.trim().is_empty() {
-            &stdout
-        } else {
-            &stderr
-        },
-        &redact_list,
-    ));
-
-    if parser::is_auth_expired_text(&clean_err) {
-        return Err(RcloneError::AuthExpired);
-    }
-    if parser::is_max_delete_text(&clean_err) {
-        return Err(RcloneError::MaxDeleteExceeded);
-    }
-
-    Err(RcloneError::CommandFailed {
-        code: output.status.code(),
-        message: clean_err.trim().to_string(),
-    })
 }
 
 #[cfg(test)]

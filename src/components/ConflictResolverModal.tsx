@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
+  AlertTriangle,
   CheckCircle2,
   Cloud,
   Copy,
@@ -27,12 +28,17 @@ export function ConflictResolverModal({
   const [conflicts, setConflicts] = useState<ConflictRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [preview, setPreview] = useState<ConflictPreview | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [resolving, setResolving] = useState(false);
+  const [resolvingChoice, setResolvingChoice] = useState<
+    "keep_local" | "keep_drive" | "keep_both" | null
+  >(null);
 
   const loadConflicts = async () => {
     setLoading(true);
+    setListError(null);
     try {
       const list = await invoke<ConflictRecord[]>("list_conflicts");
       setConflicts(list);
@@ -42,6 +48,8 @@ export function ConflictResolverModal({
         setSelectedId(null);
         setPreview(null);
       }
+    } catch (e) {
+      setListError(`No se pudieron cargar los conflictos: ${String(e)}`);
     } finally {
       setLoading(false);
     }
@@ -53,18 +61,31 @@ export function ConflictResolverModal({
 
   useEffect(() => {
     if (!selectedId) return;
+    let cancelled = false;
+    setPreview(null);
     setPreviewError(null);
+    setLoadingPreview(true);
     invoke<ConflictPreview>("preview_conflict", { conflictId: selectedId })
-      .then(setPreview)
+      .then((p) => {
+        if (!cancelled) setPreview(p);
+      })
       .catch((e) => {
-        setPreview(null);
-        setPreviewError(`No se pudo cargar la vista previa: ${String(e)}`);
+        if (!cancelled) {
+          setPreview(null);
+          setPreviewError(`No se pudo cargar la vista previa: ${String(e)}`);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPreview(false);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedId]);
 
   const handleResolve = async (choice: "keep_local" | "keep_drive" | "keep_both") => {
     if (!selectedId) return;
-    setResolving(true);
+    setResolvingChoice(choice);
     try {
       await invoke("resolve_conflict", { conflictId: selectedId, choice });
       showToast(
@@ -84,9 +105,17 @@ export function ConflictResolverModal({
     } catch (e) {
       showToast("error", String(e));
     } finally {
-      setResolving(false);
+      setResolvingChoice(null);
     }
   };
+
+  const safeOpenFile = (path: string) => {
+    openPath(path).catch((e) =>
+      showToast("error", `No se pudo abrir el archivo: ${String(e)}`)
+    );
+  };
+
+  const resolving = resolvingChoice !== null;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -103,28 +132,40 @@ export function ConflictResolverModal({
       aria-label="Resolutor visual de conflictos"
       className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
     >
-      <div className="icloud-card w-full max-w-3xl p-6 space-y-4 shadow-2xl max-h-[90vh] flex flex-col">
-        <div className="flex items-start justify-between">
+      <div className="icloud-card w-full max-w-3xl p-5 sm:p-6 gap-4 shadow-2xl max-h-[90vh] flex flex-col">
+        <div className="flex items-start justify-between gap-3 shrink-0">
           <div>
             <h3 className="text-base font-semibold">
               Resolutor visual de conflictos ({conflicts.length})
             </h3>
-            <p className="text-xs text-black/55 dark:text-white/55 mt-0.5">
+            <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
               Compará ambas versiones lado a lado. La versión descartada siempre se guarda en tu Papelera de Recuperación.
             </p>
           </div>
           <button
+            type="button"
+            disabled={resolving}
+            aria-label="Cerrar"
             onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {loading ? (
-          <div className="py-12 flex items-center justify-center gap-2 text-xs text-black/50 dark:text-white/50">
+          <div className="py-12 flex items-center justify-center gap-2 text-xs text-black/60 dark:text-white/60">
             <Loader2 className="w-4 h-4 animate-spin" />
             Cargando conflictos…
+          </div>
+        ) : listError ? (
+          <div className="py-8 text-center space-y-3">
+            <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-700 dark:text-red-300 select-text">
+              {listError}
+            </div>
+            <button type="button" onClick={loadConflicts} className="icloud-btn-secondary text-xs">
+              Reintentar
+            </button>
           </div>
         ) : conflicts.length === 0 ? (
           <div className="py-12 text-center space-y-2">
@@ -132,130 +173,180 @@ export function ConflictResolverModal({
             <p className="text-sm font-medium">¡No hay conflictos pendientes!</p>
           </div>
         ) : (
-          <div className="space-y-4 flex-1 min-h-0 overflow-y-auto">
-            {conflicts.length > 1 && (
-              <div className="flex gap-2 overflow-x-auto pb-1">
-                {conflicts.map((c) => (
-                  <button
-                    key={c.id}
-                    onClick={() => setSelectedId(c.id)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-medium shrink-0 cursor-pointer transition ${
-                      selectedId === c.id
-                        ? "bg-[#007AFF] text-white"
-                        : "bg-black/[0.05] dark:bg-white/[0.08]"
-                    }`}
-                  >
-                    {c.original_rel_path}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {previewError && (
-              <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-700 dark:text-red-300 select-text">
-                {previewError}
-              </div>
-            )}
-
-            {preview && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                {/* Versión principal (más reciente) */}
-                <div className="rounded-2xl border border-black/10 dark:border-white/10 p-4 space-y-3 bg-white/60 dark:bg-white/[0.03]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-2 text-xs font-semibold">
-                      <HardDrive className="w-4 h-4 text-[#007AFF] shrink-0" />
-                      Versión principal (más reciente)
-                    </span>
+          <>
+            <div className="space-y-4 flex-1 min-h-0 overflow-y-auto pr-0.5">
+              {conflicts.length > 1 && (
+                <div className="flex gap-2 overflow-x-auto pb-1">
+                  {conflicts.map((c) => (
                     <button
-                      onClick={() => openPath(preview.conflict.local_path)}
-                      className="text-[0.6875rem] text-[#007AFF] hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      type="button"
+                      key={c.id}
+                      onClick={() => setSelectedId(c.id)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-medium shrink-0 cursor-pointer transition ${
+                        selectedId === c.id
+                          ? "bg-[#007AFF] text-white"
+                          : "bg-black/[0.05] dark:bg-white/[0.08]"
+                      }`}
                     >
-                      Abrir <ExternalLink className="w-3 h-3" />
+                      <span className="opacity-75 mr-1">[{c.pair_name}]</span>
+                      {c.original_rel_path}
                     </button>
-                  </div>
-                  <div className="text-[0.6875rem] text-black/55 dark:text-white/55 space-y-0.5">
-                    <p className="font-mono truncate select-text">{preview.conflict.original_rel_path}</p>
-                    <p>
-                      {formatBytes(preview.local_size)} · Editado{" "}
-                      {formatRelativeTime(preview.local_modified)}
-                    </p>
-                  </div>
-                  {preview.local_text_preview ? (
-                    <pre className="text-[0.6875rem] font-mono p-2.5 rounded-xl bg-black/[0.04] dark:bg-black/30 max-h-44 overflow-auto whitespace-pre-wrap select-text">
-                      {preview.local_text_preview}
-                    </pre>
-                  ) : (
-                    <p className="text-[0.6875rem] text-black/50 dark:text-white/50 italic">
-                      {preview.is_image
-                        ? "Archivo de imagen: usá «Abrir» para compararlo visualmente."
-                        : "Sin vista previa de texto (archivo binario o mayor a 128 KB)."}
-                    </p>
-                  )}
+                  ))}
                 </div>
+              )}
 
-                {/* Versión alternativa (en conflicto) */}
-                <div className="rounded-2xl border border-black/10 dark:border-white/10 p-4 space-y-3 bg-white/60 dark:bg-white/[0.03]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-2 text-xs font-semibold">
-                      <Cloud className="w-4 h-4 text-emerald-500 shrink-0" />
-                      Versión alternativa (en conflicto)
-                    </span>
-                    <button
-                      onClick={() => openPath(preview.conflict.conflict_path)}
-                      className="text-[0.6875rem] text-[#007AFF] hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
-                    >
-                      Abrir <ExternalLink className="w-3 h-3" />
-                    </button>
-                  </div>
-                  <div className="text-[0.6875rem] text-black/55 dark:text-white/55 space-y-0.5">
-                    <p className="font-mono truncate select-text">{preview.conflict.conflict_rel_path}</p>
-                    <p>
-                      {formatBytes(preview.conflict_size)} · Editado{" "}
-                      {formatRelativeTime(preview.conflict_modified)}
-                    </p>
-                  </div>
-                  {preview.conflict_text_preview ? (
-                    <pre className="text-[0.6875rem] font-mono p-2.5 rounded-xl bg-black/[0.04] dark:bg-black/30 max-h-44 overflow-auto whitespace-pre-wrap select-text">
-                      {preview.conflict_text_preview}
-                    </pre>
-                  ) : (
-                    <p className="text-[0.6875rem] text-black/50 dark:text-white/50 italic">
-                      {preview.is_image
-                        ? "Archivo de imagen: usá «Abrir» para compararlo visualmente."
-                        : "Sin vista previa de texto (archivo binario o mayor a 128 KB)."}
-                    </p>
-                  )}
+              {previewError && (
+                <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-700 dark:text-red-300 select-text">
+                  {previewError}
                 </div>
-              </div>
-            )}
+              )}
 
-            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              {loadingPreview && (
+                <div className="py-10 flex items-center justify-center gap-2 text-xs text-black/60 dark:text-white/60">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Cargando comparación…
+                </div>
+              )}
+
+              {preview && !loadingPreview && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {/* Versión principal (más reciente) */}
+                  <div className="rounded-2xl border border-black/10 dark:border-white/10 p-4 space-y-3 bg-white/60 dark:bg-white/[0.03]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-2 text-xs font-semibold">
+                        <HardDrive className="w-4 h-4 text-[#007AFF] shrink-0" />
+                        Versión principal (más reciente)
+                      </span>
+                      {preview.local_exists && (
+                        <button
+                          type="button"
+                          onClick={() => safeOpenFile(preview.conflict.local_path)}
+                          className="text-[0.6875rem] text-[#007AFF] hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          Abrir <ExternalLink className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="text-[0.6875rem] text-black/60 dark:text-white/60 space-y-0.5">
+                      <p className="font-mono truncate select-text" title={preview.conflict.original_rel_path}>
+                        {preview.conflict.original_rel_path}
+                      </p>
+                      {preview.local_exists ? (
+                        <p>
+                          {formatBytes(preview.local_size)} · Editado{" "}
+                          {formatRelativeTime(preview.local_modified)}
+                        </p>
+                      ) : (
+                        <p className="text-amber-700 dark:text-amber-300 inline-flex items-center gap-1">
+                          <AlertTriangle className="w-3 h-3" />
+                          Este archivo ya no existe en disco.
+                        </p>
+                      )}
+                    </div>
+                    {preview.local_text_preview ? (
+                      <pre className="text-[0.6875rem] font-mono p-2.5 rounded-xl bg-black/[0.04] dark:bg-black/30 max-h-44 overflow-auto whitespace-pre-wrap select-text">
+                        {preview.local_text_preview}
+                      </pre>
+                    ) : preview.local_exists ? (
+                      <p className="text-[0.6875rem] text-black/60 dark:text-white/60 italic">
+                        {preview.is_image
+                          ? "Archivo de imagen: usá «Abrir» para compararlo visualmente."
+                          : "Sin vista previa de texto (archivo binario o mayor a 128 KB)."}
+                      </p>
+                    ) : null}
+                  </div>
+
+                  {/* Versión alternativa (en conflicto) */}
+                  <div className="rounded-2xl border border-black/10 dark:border-white/10 p-4 space-y-3 bg-white/60 dark:bg-white/[0.03]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-2 text-xs font-semibold">
+                        <Cloud className="w-4 h-4 text-emerald-500 shrink-0" />
+                        Versión alternativa (en conflicto)
+                      </span>
+                      {preview.conflict_exists && (
+                        <button
+                          type="button"
+                          onClick={() => safeOpenFile(preview.conflict.conflict_path)}
+                          className="text-[0.6875rem] text-[#007AFF] hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          Abrir <ExternalLink className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="text-[0.6875rem] text-black/60 dark:text-white/60 space-y-0.5">
+                      <p className="font-mono truncate select-text" title={preview.conflict.conflict_rel_path}>
+                        {preview.conflict.conflict_rel_path}
+                      </p>
+                      {preview.conflict_exists ? (
+                        <p>
+                          {formatBytes(preview.conflict_size)} · Editado{" "}
+                          {formatRelativeTime(preview.conflict_modified)}
+                        </p>
+                      ) : (
+                        <p className="text-amber-700 dark:text-amber-300 inline-flex items-center gap-1">
+                          <AlertTriangle className="w-3 h-3" />
+                          El archivo alternativo ya fue movido o borrado.
+                        </p>
+                      )}
+                    </div>
+                    {preview.conflict_text_preview ? (
+                      <pre className="text-[0.6875rem] font-mono p-2.5 rounded-xl bg-black/[0.04] dark:bg-black/30 max-h-44 overflow-auto whitespace-pre-wrap select-text">
+                        {preview.conflict_text_preview}
+                      </pre>
+                    ) : preview.conflict_exists ? (
+                      <p className="text-[0.6875rem] text-black/60 dark:text-white/60 italic">
+                        {preview.is_image
+                          ? "Archivo de imagen: usá «Abrir» para compararlo visualmente."
+                          : "Sin vista previa de texto (archivo binario o mayor a 128 KB)."}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-black/[0.06] dark:border-white/[0.08] shrink-0">
               <button
-                disabled={resolving}
+                type="button"
+                disabled={resolving || loadingPreview}
                 onClick={() => handleResolve("keep_both")}
                 className="icloud-btn-secondary"
               >
-                <Copy className="w-4 h-4" />
+                {resolvingChoice === "keep_both" ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Copy className="w-4 h-4" />
+                )}
                 Conservar ambos
               </button>
               <button
-                disabled={resolving}
+                type="button"
+                disabled={resolving || loadingPreview || (preview !== null && !preview.conflict_exists)}
                 onClick={() => handleResolve("keep_drive")}
                 className="icloud-btn-secondary"
               >
-                <Cloud className="w-4 h-4 text-emerald-600" />
+                {resolvingChoice === "keep_drive" ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Cloud className="w-4 h-4 text-emerald-600" />
+                )}
                 Usar versión alternativa
               </button>
               <button
-                disabled={resolving}
+                type="button"
+                disabled={resolving || loadingPreview}
                 onClick={() => handleResolve("keep_local")}
                 className="icloud-btn-primary"
               >
-                <HardDrive className="w-4 h-4" />
+                {resolvingChoice === "keep_local" ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <HardDrive className="w-4 h-4" />
+                )}
                 Conservar versión principal
               </button>
             </div>
-          </div>
+          </>
         )}
       </div>
     </div>

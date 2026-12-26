@@ -172,11 +172,17 @@ pub fn classify_rclone_error(err: &RcloneError, using_custom_oauth: bool) -> Str
     if lower.contains("must run --resync")
         || lower.contains("resync to recover")
         || lower.contains("cannot find prior path1 or path2 listings")
+        || lower.contains("all files were changed")
     {
+        let message = if lower.contains("all files were changed") {
+            "Todos los archivos cambiaron desde la última sincronización. Ejecutá una resincronización segura (--resync) para reconciliar ambos lados sin borrar tus archivos.".into()
+        } else {
+            "El estado interno de sincronización bidireccional necesita reconstruirse con una pasada segura (--resync).".into()
+        };
         return StructuredError {
             code: ErrorCode::BisyncNeedsResync,
             title: "Se requiere resincronización (resync)".into(),
-            message: "El estado interno de sincronización bidireccional necesita reconstruirse con una pasada segura (--resync).".into(),
+            message,
             technical_detail: detail,
             actions: vec![RecoveryAction::ForceResync],
             retryable: true,

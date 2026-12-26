@@ -220,9 +220,10 @@ extract_appimage_assets() {
         unsquashfs -f -q -o "$offset" -d "$root" "$appimage" "${to_extract[@]}" >/dev/null 2>&1 || true
       fi
 
-      # Resolver cadena de symlinks si .DirIcon es un enlace simbólico
-      if [[ -L "$root/.DirIcon" ]]; then
-        local hop=0 cur=".DirIcon" target="" base_dir=""
+      # Resolver cadena de symlinks tanto para .DirIcon como para el archivo .desktop
+      resolve_rel_symlink() {
+        local start_rel="$1"
+        local hop=0 cur="$start_rel" target="" base_dir=""
         while (( hop < 5 )) && [[ -L "$root/$cur" ]]; do
           target="$(readlink "$root/$cur")"
           base_dir="$(dirname "$cur")"
@@ -240,6 +241,13 @@ extract_appimage_assets() {
           fi
           (( hop += 1 ))
         done
+      }
+
+      if [[ -L "$root/.DirIcon" ]]; then
+        resolve_rel_symlink ".DirIcon"
+      fi
+      if [[ -n "$desktop_rel" && -L "$root/$desktop_rel" ]]; then
+        resolve_rel_symlink "$desktop_rel"
       fi
 
       # Extraer iconos que coincidan con Icon= del .desktop
@@ -574,9 +582,9 @@ cmd_install() {
 
   local root="$TMP_DIR/squashfs-root"
   local found_desktop=""
-  found_desktop="$(find "$root" -maxdepth 1 -type f -name '*.desktop' 2>/dev/null | head -n 1 || true)"
+  found_desktop="$(find -L "$root" -maxdepth 1 -type f -name '*.desktop' 2>/dev/null | head -n 1 || true)"
   if [[ -z "$found_desktop" && -d "$root/usr/share/applications" ]]; then
-    found_desktop="$(find "$root/usr/share/applications" -maxdepth 1 -type f -name '*.desktop' 2>/dev/null | head -n 1 || true)"
+    found_desktop="$(find -L "$root/usr/share/applications" -maxdepth 1 -type f -name '*.desktop' 2>/dev/null | head -n 1 || true)"
   fi
 
   local desktop_icon_key=""

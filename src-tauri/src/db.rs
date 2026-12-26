@@ -64,6 +64,9 @@ impl HistoryDb {
         }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -8000)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(
             "
@@ -80,6 +83,7 @@ impl HistoryDb {
             );
             CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_activity_pair ON activity_log(pair_id);
+            CREATE INDEX IF NOT EXISTS idx_activity_action_created ON activity_log(action, created_at DESC);
 
             CREATE TABLE IF NOT EXISTS conflicts (
                 id TEXT PRIMARY KEY,
@@ -92,6 +96,7 @@ impl HistoryDb {
                 detected_at TEXT NOT NULL,
                 resolved INTEGER NOT NULL DEFAULT 0
             );
+            CREATE INDEX IF NOT EXISTS idx_conflicts_resolved ON conflicts(resolved, pair_id, conflict_path);
 
             CREATE TABLE IF NOT EXISTS trash_items (
                 id TEXT PRIMARY KEY,
@@ -149,6 +154,37 @@ impl HistoryDb {
             ],
         )?;
         Ok(entry)
+    }
+
+    /// Inserta un lote de eventos de actividad en una única transacción SQLite
+    /// (evita 1 `fdatasync` por archivo en sincronizaciones masivas).
+    pub fn record_activities_batch(&self, entries: &[ActivityEntry]) -> Result<(), DbError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO activity_log (id, pair_id, pair_name, action, file_path, size_bytes, status, message, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for entry in entries {
+                stmt.execute(params![
+                    entry.id,
+                    entry.pair_id,
+                    entry.pair_name,
+                    entry.action,
+                    entry.file_path,
+                    entry.size_bytes,
+                    entry.status,
+                    entry.message,
+                    entry.created_at
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_activity(
@@ -329,6 +365,53 @@ impl HistoryDb {
         Ok(())
     }
 
+    pub fn resolve_conflicts_for_pair(&self, pair_id: &str) -> Result<usize, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        let updated = conn.execute(
+            "UPDATE conflicts SET resolved = 1 WHERE pair_id = ?1 AND resolved = 0",
+            params![pair_id],
+        )?;
+        Ok(updated)
+    }
+
+    pub fn count_unresolved_conflicts(&self) -> Result<usize, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM conflicts WHERE resolved = 0",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Inserta un lote de elementos de Papelera de Recuperación en una única transacción SQLite.
+    pub fn record_trash_items_batch(&self, items: &[TrashItem]) -> Result<usize, DbError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO trash_items (id, pair_id, pair_name, original_local_path, backup_path, size_bytes, moved_at, restored)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            )?;
+            for item in items {
+                stmt.execute(params![
+                    item.id,
+                    item.pair_id,
+                    item.pair_name,
+                    item.original_local_path,
+                    item.backup_path,
+                    item.size_bytes,
+                    item.moved_at
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(items.len())
+    }
+
     pub fn record_trash_item(
         &self,
         pair_id: &str,
@@ -453,14 +536,23 @@ impl HistoryDb {
         Ok(out)
     }
 
-    /// Mantiene a lo sumo `keep_latest` filas más recientes en `activity_log`.
+    /// Mantiene a lo sumo `keep_latest` filas más recientes en `activity_log`
+    /// aprovechando el índice `idx_activity_created`.
     pub fn prune_activity_log(&self, keep_latest: usize) -> Result<usize, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        let cutoff: Option<String> = conn
+            .query_row(
+                "SELECT created_at FROM activity_log ORDER BY created_at DESC LIMIT 1 OFFSET ?1",
+                params![keep_latest as i64],
+                |row| row.get(0),
+            )
+            .ok();
+        let Some(cutoff_ts) = cutoff else {
+            return Ok(0);
+        };
         let deleted = conn.execute(
-            "DELETE FROM activity_log WHERE id NOT IN (
-                SELECT id FROM activity_log ORDER BY created_at DESC LIMIT ?1
-             )",
-            params![keep_latest as i64],
+            "DELETE FROM activity_log WHERE created_at <= ?1",
+            params![cutoff_ts],
         )?;
         Ok(deleted)
     }

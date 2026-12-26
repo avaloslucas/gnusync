@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   BatteryCharging,
+  Bell,
   Download,
   Gauge,
   Info,
@@ -20,6 +21,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import pkg from "../../package.json";
 import { UI_SCALE_MAX, UI_SCALE_MIN } from "../hooks/useUiScale";
 import type {
   AccountConfig,
@@ -39,12 +41,47 @@ const DEFAULT_GLOBAL_EXCLUDES = [
   "Thumbs.db",
   "*.tmp",
   "*.part",
+  "*.partial",
   "*.crdownload",
   ".goutputstream-*",
   ".~lock.*",
   "~$*",
   ".gnusync-trash/**",
 ];
+
+type NumericFieldKey =
+  | "low_battery_threshold"
+  | "transfers"
+  | "remote_poll_secs"
+  | "max_delete_count"
+  | "max_delete_percent"
+  | "trash_retention_days";
+
+const NUMERIC_BOUNDS: Record<NumericFieldKey, { min: number; max: number; fallback: number }> = {
+  low_battery_threshold: { min: 5, max: 90, fallback: 15 },
+  transfers: { min: 1, max: 16, fallback: 8 },
+  remote_poll_secs: { min: 10, max: 300, fallback: 20 },
+  max_delete_count: { min: 1, max: 5000, fallback: 10 },
+  max_delete_percent: { min: 1, max: 100, fallback: 15 },
+  trash_retention_days: { min: 1, max: 365, fallback: 30 },
+};
+
+function clampInt(raw: string, bounds: { min: number; max: number; fallback: number }): number {
+  const n = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(n)) return bounds.fallback;
+  return Math.max(bounds.min, Math.min(bounds.max, n));
+}
+
+function makeNumericStrings(s: GlobalSettings): Record<NumericFieldKey, string> {
+  return {
+    low_battery_threshold: String(s.low_battery_threshold),
+    transfers: String(s.transfers),
+    remote_poll_secs: String(s.remote_poll_secs),
+    max_delete_count: String(s.max_delete_count),
+    max_delete_percent: String(s.max_delete_percent),
+    trash_retention_days: String(s.trash_retention_days),
+  };
+}
 
 interface SettingsViewProps {
   account: AccountConfig;
@@ -57,6 +94,7 @@ interface SettingsViewProps {
   onZoomOut: () => void;
   onResetScale: () => void;
   onSaved: () => void;
+  onPatchLocalSettings: (partial: Partial<GlobalSettings>) => void;
   onOpenOAuthUpgrade: () => void;
   onDisconnected: () => void;
   showToast: (kind: "info" | "success" | "warn" | "error", text: string) => void;
@@ -73,24 +111,42 @@ export function SettingsView({
   onZoomOut,
   onResetScale,
   onSaved,
+  onPatchLocalSettings,
   onOpenOAuthUpgrade,
   onDisconnected,
   showToast,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<GlobalSettings>(settings);
+  const [numText, setNumText] = useState<Record<NumericFieldKey, string>>(() =>
+    makeNumericStrings(settings)
+  );
   const [liveIntegration, setLiveIntegration] = useState<AppImageIntegrationStatus>(integration);
   const [excludesText, setExcludesText] = useState(settings.global_excludes.join("\n"));
   const [saving, setSaving] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [setupBusy, setSetupBusy] = useState(false);
+  const [uninstallMode, setUninstallMode] = useState<"keep" | "wipe" | null>(null);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [showUninstallModal, setShowUninstallModal] = useState(false);
   const [uninstallDataPaths, setUninstallDataPaths] = useState<UninstallDataPathInfo[]>([]);
   const [loadingUninstallPreview, setLoadingUninstallPreview] = useState(false);
 
+  // Sincronizar cambios externos de settings SIN pisar ediciones en curso del usuario
+  const isDirtyRef = useRef(false);
   useEffect(() => {
-    setDraft(settings);
-    setExcludesText(settings.global_excludes.join("\n"));
+    if (!isDirtyRef.current) {
+      setDraft(settings);
+      setNumText(makeNumericStrings(settings));
+      setExcludesText(settings.global_excludes.join("\n"));
+    } else {
+      // Mantener sincronizados los ajustes de aplicación instantánea
+      setDraft((prev) => ({
+        ...prev,
+        autostart: settings.autostart,
+        theme: settings.theme,
+        ui_scale: settings.ui_scale,
+      }));
+    }
   }, [settings]);
 
   useEffect(() => {
@@ -98,7 +154,6 @@ export function SettingsView({
   }, [integration]);
 
   // Re-detectar estado real en disco al abrir Ajustes o al volver el foco a la ventana
-  // (por si el usuario ejecutó appimage-setup desde la terminal).
   useEffect(() => {
     const refreshStatus = () => {
       invoke<AppImageIntegrationStatus>("get_appimage_integration_status")
@@ -115,13 +170,13 @@ export function SettingsView({
     setDraft((prev) => ({ ...prev, autostart: enabled }));
     try {
       await invoke<boolean>("set_autostart", { enabled });
+      onPatchLocalSettings({ autostart: enabled });
       showToast(
         "success",
         enabled
           ? "Inicio automático activado: GNUSync arrancará en el system tray al iniciar sesión."
           : "Inicio automático desactivado."
       );
-      onSaved();
     } catch (e) {
       setDraft((prev) => ({ ...prev, autostart: !enabled }));
       showToast("error", `No se pudo actualizar el inicio automático: ${String(e)}`);
@@ -130,35 +185,87 @@ export function SettingsView({
     }
   };
 
-  const parsedDraftExcludes = excludesText
-    .split("\n")
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const handleSelectTheme = async (theme: ThemeMode) => {
+    const prevTheme = draft.theme;
+    setDraft((prev) => ({ ...prev, theme }));
+    onPatchLocalSettings({ theme });
+    try {
+      await invoke<ThemeMode>("set_theme", { theme });
+    } catch (e) {
+      setDraft((prev) => ({ ...prev, theme: prevTheme }));
+      onPatchLocalSettings({ theme: prevTheme });
+      showToast("error", `No se pudo cambiar el tema: ${String(e)}`);
+    }
+  };
 
-  const isDirty =
-    draft.autostart !== settings.autostart ||
-    draft.theme !== settings.theme ||
-    (draft.bandwidth_limit?.trim() || null) !== (settings.bandwidth_limit?.trim() || null) ||
-    draft.drive_chunk_size !== settings.drive_chunk_size ||
-    draft.transfers !== settings.transfers ||
-    draft.remote_poll_secs !== settings.remote_poll_secs ||
-    draft.max_delete_count !== settings.max_delete_count ||
-    draft.max_delete_percent !== settings.max_delete_percent ||
-    draft.pause_on_metered !== settings.pause_on_metered ||
-    draft.pause_on_low_battery !== settings.pause_on_low_battery ||
-    draft.low_battery_threshold !== settings.low_battery_threshold ||
-    JSON.stringify(parsedDraftExcludes) !== JSON.stringify(settings.global_excludes);
+  const handleNumChange = (key: NumericFieldKey, val: string) => {
+    setNumText((prev) => ({ ...prev, [key]: val }));
+    const parsed = Number.parseInt(val.trim(), 10);
+    if (Number.isFinite(parsed)) {
+      setDraft((prev) => ({ ...prev, [key]: parsed }));
+    }
+  };
+
+  const handleNumBlur = (key: NumericFieldKey) => {
+    const clamped = clampInt(numText[key], NUMERIC_BOUNDS[key]);
+    setNumText((prev) => ({ ...prev, [key]: String(clamped) }));
+    setDraft((prev) => ({ ...prev, [key]: clamped }));
+  };
+
+  const isDirty = useMemo(() => {
+    const parsedDraftExcludes = excludesText
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const eff = (k: NumericFieldKey) => clampInt(numText[k], NUMERIC_BOUNDS[k]);
+    return (
+      (draft.bandwidth_limit?.trim() || null) !== (settings.bandwidth_limit?.trim() || null) ||
+      draft.drive_chunk_size !== settings.drive_chunk_size ||
+      eff("transfers") !== settings.transfers ||
+      eff("remote_poll_secs") !== settings.remote_poll_secs ||
+      eff("max_delete_count") !== settings.max_delete_count ||
+      eff("max_delete_percent") !== settings.max_delete_percent ||
+      eff("trash_retention_days") !== settings.trash_retention_days ||
+      draft.pause_on_metered !== settings.pause_on_metered ||
+      draft.pause_on_low_battery !== settings.pause_on_low_battery ||
+      eff("low_battery_threshold") !== settings.low_battery_threshold ||
+      draft.notify_on_conflicts !== settings.notify_on_conflicts ||
+      parsedDraftExcludes.length !== settings.global_excludes.length ||
+      parsedDraftExcludes.some((rule, idx) => rule !== settings.global_excludes[idx])
+    );
+  }, [draft, numText, excludesText, settings]);
+
+  isDirtyRef.current = isDirty;
 
   const handleDiscard = () => {
     setDraft(settings);
+    setNumText(makeNumericStrings(settings));
     setExcludesText(settings.global_excludes.join("\n"));
   };
 
   const handleSave = async () => {
     setSaving(true);
     try {
+      const clampedNums = {
+        low_battery_threshold: clampInt(
+          numText.low_battery_threshold,
+          NUMERIC_BOUNDS.low_battery_threshold
+        ),
+        transfers: clampInt(numText.transfers, NUMERIC_BOUNDS.transfers),
+        remote_poll_secs: clampInt(numText.remote_poll_secs, NUMERIC_BOUNDS.remote_poll_secs),
+        max_delete_count: clampInt(numText.max_delete_count, NUMERIC_BOUNDS.max_delete_count),
+        max_delete_percent: clampInt(
+          numText.max_delete_percent,
+          NUMERIC_BOUNDS.max_delete_percent
+        ),
+        trash_retention_days: clampInt(
+          numText.trash_retention_days,
+          NUMERIC_BOUNDS.trash_retention_days
+        ),
+      };
       const updated: GlobalSettings = {
         ...draft,
+        ...clampedNums,
         ui_scale: uiScale,
         bandwidth_limit: draft.bandwidth_limit?.trim() || null,
         global_excludes: excludesText
@@ -167,6 +274,8 @@ export function SettingsView({
           .filter(Boolean),
       };
       await invoke("save_settings", { settings: updated });
+      isDirtyRef.current = false;
+      setNumText(makeNumericStrings(updated));
       showToast("success", "Ajustes guardados y aplicados.");
       onSaved();
     } catch (e) {
@@ -175,6 +284,18 @@ export function SettingsView({
       setSaving(false);
     }
   };
+
+  // Atajo Ctrl+S para guardar ajustes pendientes
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && isDirty && !saving) {
+        e.preventDefault();
+        handleSave();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   const handleInstallAppImage = async () => {
     setSetupBusy(true);
@@ -217,6 +338,7 @@ export function SettingsView({
 
   const handleUninstallAppImage = async (removeAppData: boolean) => {
     setSetupBusy(true);
+    setUninstallMode(removeAppData ? "wipe" : "keep");
     try {
       const updated = await invoke<AppImageIntegrationStatus>("uninstall_appimage_with_setup", {
         removeAppData,
@@ -234,6 +356,7 @@ export function SettingsView({
       showToast("error", String(e));
     } finally {
       setSetupBusy(false);
+      setUninstallMode(null);
     }
   };
 
@@ -249,17 +372,17 @@ export function SettingsView({
 
   return (
     <div className="h-full overflow-y-auto px-6 md:px-8 pb-8 space-y-5 max-w-4xl mx-auto">
-      <div className="sticky top-0 z-20 -mx-6 md:-mx-8 px-6 md:px-8 py-4 bg-[#F5F5F7]/90 dark:bg-[#1C1C1E]/90 backdrop-blur-md border-b border-black/[0.05] dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
+      <div className="sticky top-0 z-20 -mx-6 md:-mx-8 px-6 md:px-8 py-4 bg-[#F5F5F7]/92 dark:bg-[#1C1C1E]/92 backdrop-blur-md border-b border-black/[0.05] dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
             <h2 className="text-xl font-semibold tracking-tight">Ajustes</h2>
             {isDirty && (
-              <span className="px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                Cambios sin guardar
+              <span className="px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-amber-500/15 text-amber-800 dark:text-amber-300">
+                Cambios sin guardar (Ctrl+S)
               </span>
             )}
           </div>
-          <p className="text-xs text-black/55 dark:text-white/55 mt-0.5">
+          <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
             Rendimiento de carga, seguridad, contexto inteligente y comportamiento de escritorio.
           </p>
         </div>
@@ -305,11 +428,11 @@ export function SettingsView({
                   API Propia ({account.client_id_preview ?? "configurada"})
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 font-medium">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-800 dark:text-amber-300 font-medium">
                   Clave compartida (velocidad limitada)
                 </span>
               )}
-              <span className="inline-flex items-center gap-1 text-black/55 dark:text-white/55">
+              <span className="inline-flex items-center gap-1 text-black/60 dark:text-white/60">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
                 {secretsInfo.encrypted_config_enabled
                   ? "rclone.conf cifrado con GNOME Keyring"
@@ -319,10 +442,11 @@ export function SettingsView({
           </div>
 
           <div className="flex items-center gap-2">
-            <button onClick={onOpenOAuthUpgrade} className="icloud-btn-secondary text-xs">
+            <button type="button" onClick={onOpenOAuthUpgrade} className="icloud-btn-secondary text-xs">
               {account.using_custom_oauth ? "Cambiar credenciales" : "Activar API Propia"}
             </button>
             <button
+              type="button"
               onClick={() => setConfirmDisconnect(true)}
               className="icloud-btn-secondary text-xs text-red-600 dark:text-red-400"
             >
@@ -360,11 +484,16 @@ export function SettingsView({
         )}
       </section>
 
-      {/* Sistema, Tema y AppImage */}
+      {/* Sistema, Tema y AppImage (cambios instantáneos) */}
       <section className="icloud-card p-5 space-y-4">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <Laptop className="w-4 h-4 text-[#007AFF]" />
-          Escritorio Linux y Apariencia
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <Laptop className="w-4 h-4 text-[#007AFF]" />
+            Escritorio Linux y Apariencia
+          </div>
+          <span className="text-[0.6875rem] text-black/55 dark:text-white/55">
+            Se aplican al instante
+          </span>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
@@ -376,17 +505,17 @@ export function SettingsView({
                   className={`px-1.5 py-0.5 rounded-full text-[0.625rem] font-medium ${
                     draft.autostart
                       ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                      : "bg-black/[0.06] dark:bg-white/[0.08] text-black/55 dark:text-white/55"
+                      : "bg-black/[0.06] dark:bg-white/[0.08] text-black/60 dark:text-white/60"
                   }`}
                 >
                   {draft.autostart ? "Activo" : "Inactivo"}
                 </span>
               </div>
-              <p className="text-[0.6875rem] text-black/55 dark:text-white/55">
+              <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
                 Abre GNUSync automáticamente en segundo plano con su ícono en el system tray.
               </p>
               {draft.autostart && !traySupported && (
-                <p className="text-[0.6875rem] text-amber-700 dark:text-amber-300 pt-0.5">
+                <p className="text-[0.6875rem] text-amber-800 dark:text-amber-300 pt-0.5">
                   No se detectó StatusNotifier/AppIndicator en este escritorio; en GNOME activá la extensión AppIndicator para ver el ícono en la barra superior.
                 </p>
               )}
@@ -411,9 +540,10 @@ export function SettingsView({
                 ] as [ThemeMode, string][]
               ).map(([m, label]) => (
                 <button
+                  type="button"
                   key={m}
-                  onClick={() => setDraft({ ...draft, theme: m })}
-                  className={`flex-1 py-1 rounded-lg text-xs font-medium cursor-pointer transition ${
+                  onClick={() => handleSelectTheme(m)}
+                  className={`flex-1 py-1 rounded-lg text-xs font-medium cursor-pointer transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF] ${
                     draft.theme === m
                       ? "bg-[#007AFF] text-white"
                       : "bg-black/[0.05] dark:bg-white/[0.08]"
@@ -428,7 +558,7 @@ export function SettingsView({
           <div className="p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] sm:col-span-2 flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="font-medium">Tamaño de texto de la interfaz</p>
-              <p className="text-[0.6875rem] text-black/50 dark:text-white/50">
+              <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
                 Atajos: <kbd className="font-mono">Ctrl +</kbd> aumentar ·{" "}
                 <kbd className="font-mono">Ctrl −</kbd> disminuir ·{" "}
                 <kbd className="font-mono">Ctrl 0</kbd> restablecer
@@ -467,9 +597,9 @@ export function SettingsView({
 
         <div className="space-y-3 pt-1 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="text-black/55 dark:text-white/55 min-w-0 flex-1">
+            <div className="text-black/60 dark:text-white/60 min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <p className="font-medium text-black/80 dark:text-white/85">
+                <p className="font-medium text-black/85 dark:text-white/90">
                   Instalación en el sistema (appimage-setup)
                 </p>
                 {liveIntegration.installed && (
@@ -530,7 +660,7 @@ export function SettingsView({
           <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] cursor-pointer">
             <div>
               <p className="font-medium">Pausar en redes medidas</p>
-              <p className="text-[0.6875rem] text-black/50 dark:text-white/50">
+              <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
                 Detecta hotspots/datos móviles vía NetworkManager.
               </p>
             </div>
@@ -557,20 +687,17 @@ export function SettingsView({
                 className="w-4 h-4 accent-[#007AFF]"
               />
             </label>
-            <div className="flex items-center gap-2 text-[0.6875rem] text-black/60 dark:text-white/60">
-              <span>Umbral:</span>
+            <div className="flex items-center gap-2 text-[0.6875rem] text-black/65 dark:text-white/65">
+              <span>Umbral (5–90%):</span>
               <input
                 type="number"
                 min={5}
-                max={50}
-                value={draft.low_battery_threshold}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    low_battery_threshold: Number(e.target.value) || 15,
-                  })
-                }
-                className="icloud-input w-20 py-1 text-xs"
+                max={90}
+                disabled={!draft.pause_on_low_battery}
+                value={numText.low_battery_threshold}
+                onChange={(e) => handleNumChange("low_battery_threshold", e.target.value)}
+                onBlur={() => handleNumBlur("low_battery_threshold")}
+                className="icloud-input w-20 py-1 text-xs disabled:opacity-45"
               />
               <span>%</span>
             </div>
@@ -600,15 +727,14 @@ export function SettingsView({
             </select>
           </div>
           <div>
-            <label className="block font-medium mb-1">Transferencias paralelas (rec. 8)</label>
+            <label className="block font-medium mb-1">Transferencias paralelas (1–16)</label>
             <input
               type="number"
               min={1}
               max={16}
-              value={draft.transfers}
-              onChange={(e) =>
-                setDraft({ ...draft, transfers: Number(e.target.value) || 8 })
-              }
+              value={numText.transfers}
+              onChange={(e) => handleNumChange("transfers", e.target.value)}
+              onBlur={() => handleNumBlur("transfers")}
               className="icloud-input text-xs"
             />
           </div>
@@ -617,20 +743,19 @@ export function SettingsView({
             <input
               value={draft.bandwidth_limit ?? ""}
               onChange={(e) => setDraft({ ...draft, bandwidth_limit: e.target.value })}
-              placeholder="Sin límite (ej. 10M)"
+              placeholder="Sin límite (ej. 10M o 5M:10M)"
               className="icloud-input text-xs"
             />
           </div>
           <div>
-            <label className="block font-medium mb-1">Chequeo remoto (seg)</label>
+            <label className="block font-medium mb-1">Chequeo remoto (10–300 seg)</label>
             <input
               type="number"
               min={10}
               max={300}
-              value={draft.remote_poll_secs}
-              onChange={(e) =>
-                setDraft({ ...draft, remote_poll_secs: Number(e.target.value) || 20 })
-              }
+              value={numText.remote_poll_secs}
+              onChange={(e) => handleNumChange("remote_poll_secs", e.target.value)}
+              onBlur={() => handleNumBlur("remote_poll_secs")}
               className="icloud-input text-xs"
             />
           </div>
@@ -639,11 +764,10 @@ export function SettingsView({
             <input
               type="number"
               min={1}
-              max={500}
-              value={draft.max_delete_count}
-              onChange={(e) =>
-                setDraft({ ...draft, max_delete_count: Number(e.target.value) || 10 })
-              }
+              max={5000}
+              value={numText.max_delete_count}
+              onChange={(e) => handleNumChange("max_delete_count", e.target.value)}
+              onBlur={() => handleNumBlur("max_delete_count")}
               className="icloud-input text-xs"
             />
           </div>
@@ -653,13 +777,36 @@ export function SettingsView({
               type="number"
               min={1}
               max={100}
-              value={draft.max_delete_percent}
-              onChange={(e) =>
-                setDraft({ ...draft, max_delete_percent: Number(e.target.value) || 15 })
-              }
+              value={numText.max_delete_percent}
+              onChange={(e) => handleNumChange("max_delete_percent", e.target.value)}
+              onBlur={() => handleNumBlur("max_delete_percent")}
               className="icloud-input text-xs"
             />
           </div>
+          <div>
+            <label className="block font-medium mb-1">Retención papelera local (días)</label>
+            <input
+              type="number"
+              min={1}
+              max={365}
+              value={numText.trash_retention_days}
+              onChange={(e) => handleNumChange("trash_retention_days", e.target.value)}
+              onBlur={() => handleNumBlur("trash_retention_days")}
+              className="icloud-input text-xs"
+            />
+          </div>
+          <label className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] cursor-pointer sm:col-span-2">
+            <span className="font-medium inline-flex items-center gap-1.5">
+              <Bell className="w-3.5 h-3.5 text-[#007AFF]" />
+              Notificar conflictos de archivos en el escritorio
+            </span>
+            <input
+              type="checkbox"
+              checked={draft.notify_on_conflicts}
+              onChange={(e) => setDraft({ ...draft, notify_on_conflicts: e.target.checked })}
+              className="w-4 h-4 accent-[#007AFF]"
+            />
+          </label>
         </div>
 
         <div className="space-y-1.5 text-xs">
@@ -694,9 +841,12 @@ export function SettingsView({
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs select-text">
           <div className="space-y-1">
             <p className="font-semibold text-sm">
-              GNUSync <span className="text-xs font-normal text-black/50 dark:text-white/50">v0.1.0</span>
+              GNUSync{" "}
+              <span className="text-xs font-normal text-black/60 dark:text-white/60">
+                v{pkg.version}
+              </span>
             </p>
-            <p className="text-black/70 dark:text-white/75">
+            <p className="text-black/75 dark:text-white/75">
               Autor: <span className="font-medium">Avalos Lucas Serafín</span>
             </p>
           </div>
@@ -727,7 +877,7 @@ export function SettingsView({
                 </div>
                 <div>
                   <h3 className="text-base font-semibold">Desinstalar GNUSync</h3>
-                  <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
+                  <p className="text-xs text-black/65 dark:text-white/65 mt-0.5">
                     Ejecutará <code className="font-mono">appimage-setup --uninstall</code> para quitar el programa de <code>~/AppImages</code>, el menú, el ícono y el inicio automático.
                   </p>
                 </div>
@@ -737,7 +887,7 @@ export function SettingsView({
                 disabled={setupBusy}
                 onClick={() => setShowUninstallModal(false)}
                 aria-label="Cerrar"
-                className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0"
+                className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -747,29 +897,31 @@ export function SettingsView({
               <p className="font-semibold text-black/85 dark:text-white/90">
                 ¿Deseás eliminar también todos los datos de la aplicación?
               </p>
-              <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
-                Esto incluye configuración, tokens locales, historial, caché y papelera de recuperación (tus carpetas sincronizadas y archivos en Google Drive <strong>nunca</strong> se tocan):
+              <p className="text-[0.6875rem] text-black/65 dark:text-white/65">
+                Esto incluye configuración, tokens locales, historial, caché, secreto del llavero y papelera de recuperación (tus carpetas sincronizadas y archivos en Google Drive <strong>nunca</strong> se tocan):
               </p>
 
               {loadingUninstallPreview ? (
-                <div className="flex items-center gap-2 text-[0.6875rem] text-black/50 dark:text-white/50 py-1">
+                <div className="flex items-center gap-2 text-[0.6875rem] text-black/60 dark:text-white/60 py-1">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   Buscando directorios de datos de GNUSync…
                 </div>
               ) : uninstallDataPaths.length > 0 ? (
-                <ul className="space-y-1 font-mono text-[0.6875rem] text-black/70 dark:text-white/75 max-h-36 overflow-y-auto pt-1 select-text">
+                <ul className="space-y-1 font-mono text-[0.6875rem] text-black/75 dark:text-white/75 max-h-36 overflow-y-auto pt-1 select-text">
                   {uninstallDataPaths.map((item) => (
                     <li
                       key={item.path}
                       className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-black/[0.03] dark:bg-black/25"
                     >
-                      <span className="truncate">{item.path}</span>
-                      <span className="shrink-0 opacity-70">{formatBytes(item.size_bytes)}</span>
+                      <span className="truncate" title={item.path}>
+                        {item.path}
+                      </span>
+                      <span className="shrink-0 opacity-75">{formatBytes(item.size_bytes)}</span>
                     </li>
                   ))}
                 </ul>
               ) : (
-                <p className="text-[0.6875rem] text-black/50 dark:text-white/50 italic">
+                <p className="text-[0.6875rem] text-black/60 dark:text-white/60 italic">
                   No se detectaron directorios de datos adicionales.
                 </p>
               )}
@@ -790,7 +942,9 @@ export function SettingsView({
                 onClick={() => handleUninstallAppImage(false)}
                 className="icloud-btn-secondary text-xs"
               >
-                {setupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                {uninstallMode === "keep" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : null}
                 Desinstalar y conservar datos
               </button>
               <button
@@ -799,7 +953,7 @@ export function SettingsView({
                 onClick={() => handleUninstallAppImage(true)}
                 className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-red-600 hover:bg-red-700 text-white transition cursor-pointer disabled:opacity-50"
               >
-                {setupBusy ? (
+                {uninstallMode === "wipe" ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <Trash2 className="w-3.5 h-3.5" />

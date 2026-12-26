@@ -27,6 +27,7 @@ import {
   Zap,
 } from "lucide-react";
 import { EditFolderModal } from "./EditFolderModal";
+import { usePairLiveStats } from "../hooks/liveStatsStore";
 import type {
   FileSyncExplanation,
   GlobalSyncSnapshot,
@@ -47,7 +48,6 @@ import {
 interface FoldersViewProps {
   pairs: SyncPair[];
   snapshot: GlobalSyncSnapshot;
-  liveStats: Record<string, SyncStats>;
   onAddFolder: () => void;
   onOpenSafetyApproval: (pairId: string) => void;
   onOpenConflicts: () => void;
@@ -59,7 +59,6 @@ interface FoldersViewProps {
 export function FoldersView({
   pairs,
   snapshot,
-  liveStats,
   onAddFolder,
   onOpenSafetyApproval,
   onOpenConflicts,
@@ -73,27 +72,37 @@ export function FoldersView({
   } | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [editingPair, setEditingPair] = useState<SyncPair | null>(null);
+  const [busyPairKey, setBusyPairKey] = useState<string | null>(null);
   const [, setTimeTick] = useState(0);
 
-  // Refrescar etiquetas de tiempo relativo ("hace X min") cada 30 s
+  // Refrescar etiquetas de tiempo relativo ("hace X min") cada 30 s solo si la ventana está visible
   useEffect(() => {
-    const id = window.setInterval(() => setTimeTick((t) => t + 1), 30000);
+    const id = window.setInterval(() => {
+      if (!document.hidden) setTimeTick((t) => t + 1);
+    }, 30000);
     return () => window.clearInterval(id);
   }, []);
 
   const handleTogglePause = async (pair: SyncPair) => {
+    const key = `pause:${pair.id}`;
+    setBusyPairKey(key);
     try {
       await invoke("toggle_pair_pause", { pairId: pair.id, paused: !pair.paused });
       onRefresh();
     } catch (e) {
       showToast("error", String(e));
+    } finally {
+      setBusyPairKey(null);
     }
   };
 
   const handleToggleProtectDeletes = async (pair: SyncPair) => {
+    const key = `protect:${pair.id}`;
+    setBusyPairKey(key);
     try {
       await invoke("update_sync_pair", {
         pairId: pair.id,
+        name: pair.name,
         mode: pair.mode,
         protectDeletes: !pair.protect_deletes,
         excludes: pair.excludes,
@@ -107,18 +116,26 @@ export function FoldersView({
       onRefresh();
     } catch (e) {
       showToast("error", String(e));
+    } finally {
+      setBusyPairKey(null);
     }
   };
 
   const handleSyncNow = async (pair: SyncPair, forceResync = false) => {
+    const key = `sync:${pair.id}`;
+    setBusyPairKey(key);
     try {
       await invoke("sync_pair_now", { pairId: pair.id, forceResync });
     } catch (e) {
       showToast("error", String(e));
+    } finally {
+      setBusyPairKey(null);
     }
   };
 
   const handleRemove = async (pair: SyncPair) => {
+    const key = `remove:${pair.id}`;
+    setBusyPairKey(key);
     try {
       await invoke("remove_sync_pair", { pairId: pair.id });
       setConfirmRemoveId(null);
@@ -129,6 +146,8 @@ export function FoldersView({
       onRefresh();
     } catch (e) {
       showToast("error", String(e));
+    } finally {
+      setBusyPairKey(null);
     }
   };
 
@@ -178,18 +197,19 @@ export function FoldersView({
   };
 
   const countdown = formatCountdown(snapshot.paused_until);
+  const isGloballyPaused = snapshot.global_paused || Boolean(snapshot.context_paused_reason);
 
   return (
     <div className="h-full overflow-y-auto p-6 md:p-8 space-y-5">
       {/* Encabezado */}
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-semibold tracking-tight">Carpetas sincronizadas</h2>
-          <p className="text-xs text-black/55 dark:text-white/55 mt-0.5">
+          <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
             Archivos reales en tu disco sincronizados en tiempo real con Google Drive.
           </p>
         </div>
-        <button onClick={onAddFolder} className="icloud-btn-primary">
+        <button type="button" onClick={onAddFolder} className="icloud-btn-primary shrink-0">
           <Plus className="w-4 h-4" />
           Agregar carpeta
         </button>
@@ -197,58 +217,58 @@ export function FoldersView({
 
       {/* Banners contextuales persistentes */}
       {snapshot.auth_expired && (
-        <div className="icloud-card p-3.5 border-red-500/30 bg-red-500/[0.08] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 text-xs text-red-700 dark:text-red-300">
+        <div className="icloud-card p-3.5 border-red-500/30 bg-red-500/[0.08] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-red-700 dark:text-red-300 min-w-0">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
               Tu sesión de Google Drive expiró o fue revocada (<code>invalid_grant</code>).
               Reconectá en 1 clic para reanudar.
             </span>
           </div>
-          <button onClick={onOpenOAuthUpgrade} className="icloud-btn-primary text-xs py-1.5 shrink-0">
+          <button type="button" onClick={onOpenOAuthUpgrade} className="icloud-btn-primary text-xs py-1.5 shrink-0">
             Reconectar cuenta
           </button>
         </div>
       )}
 
       {snapshot.unresolved_conflicts > 0 && (
-        <div className="icloud-card p-3.5 border-amber-500/35 bg-amber-500/[0.08] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 text-xs text-amber-800 dark:text-amber-200">
+        <div className="icloud-card p-3.5 border-amber-500/35 bg-amber-500/[0.08] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-amber-800 dark:text-amber-200 min-w-0">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
               <strong>
                 {snapshot.unresolved_conflicts} archivo(s) en conflicto
               </strong>{" "}
-              requieren tu decisión (PC vs. Google Drive).
+              requieren tu decisión (versión principal vs. alternativa).
             </span>
           </div>
-          <button onClick={onOpenConflicts} className="icloud-btn-primary text-xs py-1.5 shrink-0">
+          <button type="button" onClick={onOpenConflicts} className="icloud-btn-primary text-xs py-1.5 shrink-0">
             Resolver conflictos
           </button>
         </div>
       )}
 
       {snapshot.context_paused_reason && (
-        <div className="icloud-card p-3.5 border-blue-500/25 bg-blue-500/[0.06] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 text-xs text-blue-800 dark:text-blue-200">
+        <div className="icloud-card p-3.5 border-blue-500/25 bg-blue-500/[0.06] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-blue-800 dark:text-blue-200 min-w-0">
             <WifiOff className="w-4 h-4 shrink-0" />
             <span>{snapshot.context_paused_reason}</span>
           </div>
-          <button onClick={handleOverrideContext} className="icloud-btn-secondary text-xs py-1.5 shrink-0">
+          <button type="button" onClick={handleOverrideContext} className="icloud-btn-secondary text-xs py-1.5 shrink-0">
             Sincronizar igual ahora
           </button>
         </div>
       )}
 
       {snapshot.global_paused && (
-        <div className="icloud-card p-3.5 border-black/10 dark:border-white/10 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 text-xs text-black/70 dark:text-white/70">
+        <div className="icloud-card p-3.5 border-black/10 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-black/75 dark:text-white/75 min-w-0">
             <Pause className="w-4 h-4 text-amber-500 shrink-0" />
             <span>
               Sincronización en pausa global{countdown ? ` · ${countdown}` : ""}.
             </span>
           </div>
-          <button onClick={handleResumeGlobal} className="icloud-btn-primary text-xs py-1.5 shrink-0">
+          <button type="button" onClick={handleResumeGlobal} className="icloud-btn-primary text-xs py-1.5 shrink-0">
             Reanudar ahora
           </button>
         </div>
@@ -285,13 +305,13 @@ export function FoldersView({
                 }
               : rawPair;
             const rt = snapshot.pair_states[pair.id];
-            const stats = liveStats[pair.id] ?? rt?.stats ?? null;
             return (
               <PairCard
                 key={pair.id}
                 pair={pair}
                 runtime={rt}
-                stats={stats}
+                isGloballyPaused={isGloballyPaused}
+                busyKey={busyPairKey}
                 confirmingRemove={confirmRemoveId === pair.id}
                 inspectExplanation={
                   inspectResult?.pairId === pair.id ? inspectResult.explanation : null
@@ -340,7 +360,8 @@ export function FoldersView({
 function PairCard({
   pair,
   runtime,
-  stats,
+  isGloballyPaused,
+  busyKey,
   confirmingRemove,
   inspectExplanation,
   onDismissInspect,
@@ -360,7 +381,8 @@ function PairCard({
 }: {
   pair: SyncPair;
   runtime?: PairRuntimeState;
-  stats: SyncStats | null;
+  isGloballyPaused: boolean;
+  busyKey: string | null;
   confirmingRemove: boolean;
   inspectExplanation: FileSyncExplanation | null;
   onDismissInspect: () => void;
@@ -380,11 +402,9 @@ function PairCard({
 }) {
   const status = runtime?.status ?? (pair.paused ? "paused" : "idle");
   const isSyncing = status === "syncing";
+  const isQueued = status === "queued";
   const isApproval = status === "awaiting_approval";
-  const pct =
-    stats && stats.total_bytes > 0
-      ? Math.min(100, Math.round((stats.bytes / stats.total_bytes) * 100))
-      : null;
+  const isCardBusy = busyKey !== null && busyKey.endsWith(`:${pair.id}`);
 
   const ModeIcon =
     pair.mode === "bidirectional"
@@ -395,15 +415,17 @@ function PairCard({
 
   return (
     <div className="icloud-card p-4 space-y-3 transition-all">
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex items-start gap-3.5 min-w-0">
-          <div className="w-11 h-11 rounded-2xl bg-[#007AFF]/12 text-[#007AFF] flex items-center justify-center shrink-0 mt-0.5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-3 min-w-0 flex-1 basis-[17rem]">
+          <div className="w-10 h-10 rounded-2xl bg-[#007AFF]/12 text-[#007AFF] flex items-center justify-center shrink-0 mt-0.5">
             <Folder className="w-5 h-5" />
           </div>
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-[0.9375rem] font-semibold truncate">{pair.name}</h3>
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-black/[0.05] dark:bg-white/[0.08] text-black/70 dark:text-white/75">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <h3 className="text-[0.9375rem] font-semibold truncate max-w-full" title={pair.name}>
+                {pair.name}
+              </h3>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-black/[0.05] dark:bg-white/[0.08] text-black/75 dark:text-white/80">
                 <ModeIcon className="w-3 h-3" />
                 {syncModeLabel(pair.mode)}
               </span>
@@ -419,7 +441,10 @@ function PairCard({
               <StatusPill status={status} lastSyncAt={pair.last_sync_at} />
             </div>
 
-            <p className="text-xs text-black/55 dark:text-white/55 truncate font-mono select-text">
+            <p
+              className="text-xs text-black/60 dark:text-white/60 truncate font-mono select-text"
+              title={`${pair.local_path} ↔ Drive:/${pair.remote_path || "(Raíz)"}`}
+            >
               {pair.local_path} ↔ Drive:/{pair.remote_path || "(Raíz)"}
             </p>
 
@@ -427,6 +452,7 @@ function PairCard({
             <div className="flex flex-wrap items-center gap-2 pt-0.5">
               {pair.skipped_gdocs_count > 0 && (
                 <button
+                  type="button"
                   onClick={onOpenDriveWeb}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[0.6875rem] bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/15 transition cursor-pointer"
                   title="Los documentos nativos de Google Docs/Sheets/Slides permanecen editables en Drive web"
@@ -436,13 +462,14 @@ function PairCard({
                 </button>
               )}
               {pair.skipped_excluded_count > 0 && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[0.6875rem] bg-black/[0.04] dark:bg-white/[0.06] text-black/55 dark:text-white/55">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[0.6875rem] bg-black/[0.05] dark:bg-white/[0.07] text-black/65 dark:text-white/65">
                   {pair.skipped_excluded_count} omitidos por reglas
                 </span>
               )}
               <button
+                type="button"
                 onClick={onInspectWhy}
-                className="inline-flex items-center gap-1 text-[0.6875rem] text-black/45 dark:text-white/45 hover:text-[#007AFF] transition cursor-pointer"
+                className="inline-flex items-center gap-1 text-[0.6875rem] text-black/60 dark:text-white/60 hover:text-[#007AFF] transition cursor-pointer"
                 title="Elegí cualquier archivo dentro de esta carpeta para saber si se sincroniza o qué regla lo ignora"
               >
                 <HelpCircle className="w-3 h-3" />
@@ -453,17 +480,24 @@ function PairCard({
         </div>
 
         {/* Acciones rápidas */}
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1 shrink-0 ml-auto">
           <IconAction
-            title="Sincronizar ahora"
+            title={
+              isGloballyPaused
+                ? "Reanudá la sincronización global primero"
+                : isQueued
+                ? "En cola de sincronización"
+                : "Sincronizar ahora"
+            }
             onClick={onSyncNow}
-            disabled={isSyncing || pair.paused}
+            disabled={isSyncing || isQueued || pair.paused || isGloballyPaused || isCardBusy}
           >
             <RefreshCw className={`w-4 h-4 ${isSyncing ? "animate-spin text-[#007AFF]" : ""}`} />
           </IconAction>
           <IconAction
             title={pair.paused ? "Reanudar carpeta" : "Pausar carpeta"}
             onClick={onTogglePause}
+            disabled={isCardBusy}
           >
             {pair.paused ? <Play className="w-4 h-4 text-emerald-600" /> : <Pause className="w-4 h-4" />}
           </IconAction>
@@ -474,66 +508,37 @@ function PairCard({
                 : "Activar 'Proteger contra borrados' (nunca propaga eliminaciones)"
             }
             onClick={onToggleProtect}
+            disabled={isCardBusy}
           >
             <Shield
               className={`w-4 h-4 ${pair.protect_deletes ? "text-emerald-500" : ""}`}
             />
           </IconAction>
-          <IconAction title="Editar modo y exclusiones" onClick={onEdit}>
+          <IconAction title="Editar nombre, modo y exclusiones" onClick={onEdit} disabled={isCardBusy}>
             <SlidersHorizontal className="w-4 h-4" />
           </IconAction>
           <IconAction title="Abrir carpeta local" onClick={onOpenLocal}>
             <FolderOpen className="w-4 h-4" />
           </IconAction>
-          <IconAction title="Desvincular carpeta (no borra archivos)" onClick={onRequestRemove}>
-            <Trash2 className="w-4 h-4 hover:text-red-500" />
+          <IconAction
+            title="Desvincular carpeta (no borra archivos)"
+            onClick={onRequestRemove}
+            disabled={isCardBusy}
+            danger
+          >
+            <Trash2 className="w-4 h-4" />
           </IconAction>
         </div>
       </div>
 
-      {/* Progreso en vivo */}
-      {isSyncing && (() => {
-        const liveTransferSpeed =
-          stats?.transferring?.reduce((acc, t) => acc + (t.speed > 0 ? t.speed : 0), 0) ?? 0;
-        const displaySpeed = liveTransferSpeed > 0 ? liveTransferSpeed : (stats?.speed ?? 0);
-        const activeCount = stats?.transferring?.length ?? 0;
-        const activeLabel = stats?.transferring?.[0]?.name
-          ? activeCount > 1
-            ? `Transfiriendo: ${stats.transferring[0].name} (+${activeCount - 1} en paralelo)`
-            : `Transfiriendo: ${stats.transferring[0].name}`
-          : runtime?.status_message ?? "Analizando cambios…";
-        return (
-          <div className="rounded-xl bg-[#007AFF]/[0.06] border border-[#007AFF]/15 p-3 space-y-2">
-            <div className="flex items-center justify-between text-xs gap-2">
-              <span className="font-medium text-[#007AFF] truncate">{activeLabel}</span>
-              <span className="text-black/60 dark:text-white/60 shrink-0 font-mono">
-                {stats
-                  ? [
-                      stats.total_transfers > 0
-                        ? `${stats.transfers}/${stats.total_transfers}`
-                        : null,
-                      displaySpeed > 0 ? formatSpeed(displaySpeed) : null,
-                      pct !== null ? `${pct}%` : null,
-                      formatEta(stats.eta) ? `ETA ${formatEta(stats.eta)}` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ") || "Analizando…"
-                  : "Analizando…"}
-              </span>
-            </div>
-            <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
-              {pct !== null ? (
-                <div
-                  className="h-full bg-[#007AFF] transition-all duration-300"
-                  style={{ width: `${pct}%` }}
-                />
-              ) : (
-                <div className="h-full bg-[#007AFF] rounded-full gnusync-indeterminate-bar" />
-              )}
-            </div>
-          </div>
-        );
-      })()}
+      {/* Progreso en vivo (aislado por useSyncExternalStore para 0 re-renders en el resto de la app) */}
+      {isSyncing && (
+        <PairProgressBar
+          pairId={pair.id}
+          fallbackStats={runtime?.stats ?? null}
+          fallbackMessage={runtime?.status_message ?? null}
+        />
+      )}
 
       {/* Alerta de Escudo Anti-Borrado */}
       {isApproval && (
@@ -589,19 +594,51 @@ function PairCard({
 
       {/* Resultado del micro-inspector "¿Por qué no sincroniza?" */}
       {inspectExplanation && (
-        <div className="rounded-xl bg-black/[0.04] dark:bg-white/[0.06] px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
-          <div className="space-y-0.5 min-w-0">
-            <p className="font-medium truncate">
-              {inspectExplanation.file_path.split("/").pop()}
-            </p>
-            <p className="text-black/65 dark:text-white/65">{inspectExplanation.reason}</p>
+        <div
+          className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs ${
+            inspectExplanation.will_sync
+              ? "bg-emerald-500/[0.08] border-emerald-500/25"
+              : "bg-amber-500/[0.08] border-amber-500/25"
+          }`}
+        >
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            {inspectExplanation.will_sync ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <p className="font-medium truncate">
+                  {inspectExplanation.file_path.split("/").pop()}
+                </p>
+                {inspectExplanation.matched_rule && (
+                  <code className="px-1.5 py-0.5 rounded bg-black/[0.08] dark:bg-white/[0.12] font-mono text-[0.6875rem] select-text">
+                    {inspectExplanation.matched_rule}
+                  </code>
+                )}
+              </div>
+              <p className="text-black/75 dark:text-white/75">{inspectExplanation.reason}</p>
+            </div>
           </div>
-          <button
-            onClick={onDismissInspect}
-            className="text-xs text-[#007AFF] font-medium shrink-0 cursor-pointer"
-          >
-            Entendido
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {!inspectExplanation.will_sync && inspectExplanation.matched_rule && (
+              <button
+                type="button"
+                onClick={onEdit}
+                className="icloud-btn-secondary text-xs py-1 px-2.5"
+              >
+                Editar exclusiones
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onDismissInspect}
+              className="text-xs text-[#007AFF] font-medium cursor-pointer"
+            >
+              Entendido
+            </button>
+          </div>
         </div>
       )}
 
@@ -794,6 +831,14 @@ function StatusPill({
         </span>
       );
     default:
+      if (!lastSyncAt) {
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-black/[0.06] dark:bg-white/[0.09] text-black/65 dark:text-white/65">
+            <Clock className="w-3 h-3" />
+            Pendiente de primera sincronización
+          </span>
+        );
+      }
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">
           <CheckCircle2 className="w-3 h-3" />
@@ -803,16 +848,76 @@ function StatusPill({
   }
 }
 
+function PairProgressBar({
+  pairId,
+  fallbackStats,
+  fallbackMessage,
+}: {
+  pairId: string;
+  fallbackStats: SyncStats | null;
+  fallbackMessage: string | null;
+}) {
+  const live = usePairLiveStats(pairId);
+  const stats = live ?? fallbackStats;
+  const pct =
+    stats && stats.total_bytes > 0
+      ? Math.min(100, Math.round((stats.bytes / stats.total_bytes) * 100))
+      : null;
+  const liveTransferSpeed =
+    stats?.transferring?.reduce((acc, t) => acc + (t.speed > 0 ? t.speed : 0), 0) ?? 0;
+  const displaySpeed = liveTransferSpeed > 0 ? liveTransferSpeed : (stats?.speed ?? 0);
+  const activeCount = stats?.transferring?.length ?? 0;
+  const activeLabel = stats?.transferring?.[0]?.name
+    ? activeCount > 1
+      ? `Transfiriendo: ${stats.transferring[0].name} (+${activeCount - 1} en paralelo)`
+      : `Transfiriendo: ${stats.transferring[0].name}`
+    : fallbackMessage ?? "Analizando cambios…";
+
+  return (
+    <div className="rounded-xl bg-[#007AFF]/[0.06] border border-[#007AFF]/15 p-3 space-y-2">
+      <div className="flex flex-wrap items-center justify-between text-xs gap-2">
+        <span className="font-medium text-[#007AFF] truncate min-w-0" title={activeLabel}>
+          {activeLabel}
+        </span>
+        <span className="text-black/65 dark:text-white/65 shrink-0 font-mono">
+          {stats
+            ? [
+                stats.total_transfers > 0 ? `${stats.transfers}/${stats.total_transfers}` : null,
+                displaySpeed > 0 ? formatSpeed(displaySpeed) : null,
+                pct !== null ? `${pct}%` : null,
+                formatEta(stats.eta) ? `ETA ${formatEta(stats.eta)}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ") || "Analizando…"
+            : "Analizando…"}
+        </span>
+      </div>
+      <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
+        {pct !== null ? (
+          <div
+            className="h-full bg-[#007AFF] transition-all duration-300"
+            style={{ width: `${pct}%` }}
+          />
+        ) : (
+          <div className="h-full bg-[#007AFF] rounded-full gnusync-indeterminate-bar" />
+        )}
+      </div>
+    </div>
+  );
+}
+
 function IconAction({
   children,
   title,
   onClick,
   disabled,
+  danger,
 }: {
   children: React.ReactNode;
   title: string;
   onClick: () => void;
   disabled?: boolean;
+  danger?: boolean;
 }) {
   return (
     <button
@@ -821,7 +926,11 @@ function IconAction({
       aria-label={title}
       onClick={onClick}
       disabled={disabled}
-      className="p-2 rounded-xl text-black/60 dark:text-white/65 hover:bg-black/[0.06] dark:hover:bg-white/[0.09] disabled:opacity-40 transition cursor-pointer"
+      className={`p-2 rounded-xl disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF] ${
+        danger
+          ? "text-black/65 dark:text-white/70 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10"
+          : "text-black/65 dark:text-white/70 hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
+      }`}
     >
       {children}
     </button>

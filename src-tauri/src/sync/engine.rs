@@ -6,10 +6,11 @@ use crate::sync::safety::{compute_rclone_max_delete, resolve_exdev_safe_backup_d
 use crate::system::secrets::{sanitize_secrets, SecretManager};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EngineRunOptions {
     pub dry_run: bool,
     pub force_resync: bool,
@@ -19,6 +20,10 @@ pub struct EngineRunOptions {
     pub safe_merge_only: bool,
     /// Cuando la cuenta usa credenciales OAuth propias (API Propia), habilita pacer rápido.
     pub using_custom_oauth: bool,
+    /// Motor de filtros ya compilado para evitar recompilar `GlobSet` por cada llamada.
+    pub precompiled_filters: Option<Arc<FilterEngine>>,
+    /// Slot opcional para informar `backup_dir` al llamador incluso si `rclone` termina en error.
+    pub backup_dir_out: Option<Arc<StdMutex<Option<PathBuf>>>>,
 }
 
 impl Default for EngineRunOptions {
@@ -29,6 +34,8 @@ impl Default for EngineRunOptions {
             force_bypass_max_delete: false,
             safe_merge_only: false,
             using_custom_oauth: false,
+            precompiled_filters: None,
+            backup_dir_out: None,
         }
     }
 }
@@ -78,7 +85,14 @@ pub async fn run_pair_sync<F>(
 where
     F: FnMut(RcloneLogEvent),
 {
-    let filters = FilterEngine::compile_for_pair(paths, pair, &settings.global_excludes);
+    let owned_filters;
+    let filters: &FilterEngine = match opts.precompiled_filters.as_deref() {
+        Some(f) => f,
+        None => {
+            owned_filters = FilterEngine::compile_for_pair(paths, pair, &settings.global_excludes);
+            &owned_filters
+        }
+    };
     let (filter_file, filters_hash) = filters.write_filter_file(paths, &pair.id)?;
     let filters_changed = pair
         .filters_hash
@@ -99,6 +113,12 @@ where
     } else {
         None
     };
+
+    if let Some(ref slot) = opts.backup_dir_out {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = backup_dir.clone();
+        }
+    }
 
     // Caso especial 1: "Proteger contra borrados" en Bidireccional o "Fusionar sin borrar"
     // Implementado con `rclone copy --update` respetando la dirección del modo configurado
@@ -536,7 +556,11 @@ where
                                     if matches!(kind, FileOpKind::Copied | FileOpKind::Uploaded | FileOpKind::Downloaded) {
                                         files_transferred += 1;
                                     }
-                                    if track_local_touches && !object.is_empty() {
+                                    // Nunca registrar `Uploaded` como toque local (rclone solo leyó el archivo)
+                                    if track_local_touches
+                                        && !object.is_empty()
+                                        && !matches!(kind, FileOpKind::Uploaded | FileOpKind::Skipped)
+                                    {
                                         touched_local_paths.push(Path::new(local_root).join(object));
                                     }
                                 }
@@ -572,7 +596,8 @@ where
     }
 
     if !status.success() {
-        let redact_list: Vec<&str> = secrets.config_passphrase().into_iter().collect();
+        let pass_opt = secrets.config_passphrase();
+        let redact_list: Vec<&str> = pass_opt.as_deref().into_iter().collect();
         let raw_msg = if error_lines.is_empty() {
             format!("rclone terminó con código {:?}", status.code())
         } else {

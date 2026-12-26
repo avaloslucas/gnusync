@@ -124,16 +124,17 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
   const handleConfirmAdd = async () => {
     setSaving(true);
     setError(null);
+    const displayName = name.trim() || "Carpeta";
     try {
       await invoke("add_sync_pair", {
-        name: name.trim() || "Carpeta",
+        name: displayName,
         localPath,
         remotePath,
         mode,
         protectDeletes,
         excludes: parsedExcludes(),
       });
-      showToast("success", `Carpeta '${name}' vinculada. Sincronización iniciada.`);
+      showToast("success", `Carpeta '${displayName}' vinculada. Sincronización iniciada.`);
       onAdded();
       onClose();
     } catch (e) {
@@ -141,6 +142,11 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
     } finally {
       setSaving(false);
     }
+  };
+
+  const goToStep = (next: 1 | 2 | 3) => {
+    setError(null);
+    setStep(next);
   };
 
   useEffect(() => {
@@ -174,12 +180,21 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
             </p>
           </div>
           <button
+            type="button"
+            disabled={saving}
+            aria-label="Cerrar"
             onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {error && (
+          <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-700 dark:text-red-300 select-text">
+            {error}
+          </div>
+        )}
 
         {/* Paso 1: Carpeta Local */}
         {step === 1 && (
@@ -214,8 +229,9 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 Cancelar
               </button>
               <button
+                type="button"
                 disabled={!localPath.trim()}
-                onClick={() => setStep(2)}
+                onClick={() => goToStep(2)}
                 className="icloud-btn-primary"
               >
                 Siguiente: Elegir en Drive
@@ -305,12 +321,19 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
               </button>
             </div>
 
-            <div className="flex justify-between pt-2">
-              <button onClick={() => setStep(1)} className="icloud-btn-secondary">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <button type="button" onClick={() => goToStep(1)} className="icloud-btn-secondary">
                 Atrás
               </button>
-              <button onClick={() => setStep(3)} className="icloud-btn-primary">
-                Usar: Drive:/{remotePath || "(Raíz)"}
+              <button
+                type="button"
+                onClick={() => goToStep(3)}
+                className="icloud-btn-primary max-w-full"
+                title={`Drive:/${remotePath || "(Raíz)"}`}
+              >
+                <span className="truncate max-w-[16rem]">
+                  Usar: Drive:/{remotePath || "(Raíz)"}
+                </span>
               </button>
             </div>
           </div>
@@ -399,7 +422,10 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
               <textarea
                 rows={2}
                 value={excludesText}
-                onChange={(e) => setExcludesText(e.target.value)}
+                onChange={(e) => {
+                  setExcludesText(e.target.value);
+                  setPreview(null);
+                }}
                 placeholder="*.log&#10;cache/**"
                 className="icloud-input font-mono text-xs"
               />
@@ -430,7 +456,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                     <strong>{preview.excluded_local_count}</strong> omitidos por reglas.
                   </p>
                   {preview.deletes > 0 && (
-                    <div className="flex items-start gap-2 text-[0.6875rem] text-amber-700 dark:text-amber-300 bg-amber-500/10 rounded-lg p-2">
+                    <div className="flex items-start gap-2 text-[0.6875rem] text-amber-800 dark:text-amber-300 bg-amber-500/10 rounded-lg p-2">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                       <span>
                         Este modo eliminaría {preview.deletes} archivo(s) en destino. Si no querés borrar nada, activá{" "}
@@ -439,22 +465,35 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                       </span>
                     </div>
                   )}
+                  {preview.changes.length > 0 && (
+                    <details className="text-[0.6875rem] text-black/65 dark:text-white/65 pt-0.5">
+                      <summary className="cursor-pointer font-medium hover:underline">
+                        Ver detalle de cambios ({preview.changes.length})
+                      </summary>
+                      <ul className="mt-1.5 max-h-32 overflow-y-auto space-y-1 font-mono bg-black/[0.04] dark:bg-black/30 rounded-lg p-2 select-text">
+                        {preview.changes.slice(0, 40).map((c, idx) => (
+                          <li key={`${c.action}-${c.path}-${idx}`} className="truncate">
+                            [{c.action}] {c.path}
+                          </li>
+                        ))}
+                        {preview.changes.length > 40 && (
+                          <li className="italic opacity-75">
+                            …y {preview.changes.length - 40} cambio(s) más
+                          </li>
+                        )}
+                      </ul>
+                    </details>
+                  )}
                 </div>
               ) : (
-                <p className="text-[0.6875rem] text-black/55 dark:text-white/55">
+                <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
                   Podés simular antes de vincular para ver exactamente qué archivos se moverán y cuántos Google Docs viven solo en la web.
                 </p>
               )}
             </div>
 
-            {error && (
-              <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-600 dark:text-red-300">
-                {error}
-              </div>
-            )}
-
             <div className="flex justify-between pt-2">
-              <button onClick={() => setStep(2)} className="icloud-btn-secondary">
+              <button type="button" onClick={() => goToStep(2)} className="icloud-btn-secondary">
                 Atrás
               </button>
               <button

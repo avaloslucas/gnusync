@@ -1,25 +1,26 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
   ArrowDownCircle,
   ArrowUpCircle,
   History,
+  Loader2,
   RefreshCw,
   RotateCcw,
   Search,
   Trash2,
 } from "lucide-react";
-import type { ActivityEntry, SyncStats, TrashItem } from "../types/gnusync";
+import { useAllLiveStats } from "../hooks/liveStatsStore";
+import type { ActivityEntry, TrashItem } from "../types/gnusync";
 import { formatBytes, formatRelativeTime, formatSpeed } from "../types/gnusync";
 
 interface ActivityViewProps {
-  liveStats: Record<string, SyncStats>;
   refreshKey?: string;
   showToast: (kind: "info" | "success" | "warn" | "error", text: string) => void;
 }
 
-export function ActivityView({ liveStats, refreshKey, showToast }: ActivityViewProps) {
+export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
   const [subTab, setSubTab] = useState<"history" | "trash">("history");
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
   const [trash, setTrash] = useState<TrashItem[]>([]);
@@ -27,7 +28,9 @@ export function ActivityView({ liveStats, refreshKey, showToast }: ActivityViewP
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [restoringId, setRestoringId] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
+  const [refreshing, setRefreshing] = useState(true);
+  const [loadedHistoryOnce, setLoadedHistoryOnce] = useState(false);
+  const [loadedTrashOnce, setLoadedTrashOnce] = useState(false);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);
@@ -44,9 +47,11 @@ export function ActivityView({ liveStats, refreshKey, showToast }: ActivityViewP
           query: debouncedQuery || null,
         });
         setActivity(list);
+        setLoadedHistoryOnce(true);
       } else {
         const items = await invoke<TrashItem[]>("list_trash");
         setTrash(items);
+        setLoadedTrashOnce(true);
       }
     } catch (e) {
       showToast("error", String(e));
@@ -57,7 +62,14 @@ export function ActivityView({ liveStats, refreshKey, showToast }: ActivityViewP
 
   useEffect(() => {
     loadData();
-  }, [loadData, refreshKey]);
+  }, [loadData]);
+
+  // Refrescar por cambios en vivo solo cuando el usuario está viendo el historial
+  useEffect(() => {
+    if (subTab === "history" && refreshKey) {
+      loadData();
+    }
+  }, [refreshKey, subTab, loadData]);
 
   const handleRestore = async (item: TrashItem) => {
     setRestoringId(item.id);
@@ -72,16 +84,22 @@ export function ActivityView({ liveStats, refreshKey, showToast }: ActivityViewP
     }
   };
 
-  const activeTransfers = Object.entries(liveStats).flatMap(([pairId, st]) =>
-    st.transferring.map((t) => ({ pairId, ...t }))
-  );
+  const filteredTrash = useMemo(() => {
+    if (!debouncedQuery) return trash;
+    const q = debouncedQuery.toLowerCase();
+    return trash.filter(
+      (item) =>
+        item.original_local_path.toLowerCase().includes(q) ||
+        item.pair_name.toLowerCase().includes(q)
+    );
+  }, [trash, debouncedQuery]);
 
   return (
     <div className="h-full overflow-y-auto p-6 md:p-8 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-semibold tracking-tight">Actividad y Papelera</h2>
-          <p className="text-xs text-black/55 dark:text-white/55 mt-0.5">
+          <p className="text-xs text-black/60 dark:text-white/60 mt-0.5">
             Transferencias en tiempo real, historial y restauración local en 1 clic.
           </p>
         </div>
@@ -98,171 +116,220 @@ export function ActivityView({ liveStats, refreshKey, showToast }: ActivityViewP
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
           </button>
           <div className="inline-flex rounded-xl bg-black/[0.05] dark:bg-white/[0.08] p-1">
-          <button
-            onClick={() => setSubTab("history")}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-              subTab === "history"
-                ? "bg-white dark:bg-[#2C2C2E] shadow-sm"
-                : "text-black/60 dark:text-white/60"
-            }`}
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <History className="w-3.5 h-3.5" />
-              Historial
-            </span>
-          </button>
-          <button
-            onClick={() => setSubTab("trash")}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-              subTab === "trash"
-                ? "bg-white dark:bg-[#2C2C2E] shadow-sm"
-                : "text-black/60 dark:text-white/60"
-            }`}
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <RotateCcw className="w-3.5 h-3.5" />
-              Papelera de Recuperación
-            </span>
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => setSubTab("history")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                subTab === "history"
+                  ? "bg-white dark:bg-[#2C2C2E] shadow-sm"
+                  : "text-black/65 dark:text-white/65"
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <History className="w-3.5 h-3.5" />
+                Historial
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab("trash")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                subTab === "trash"
+                  ? "bg-white dark:bg-[#2C2C2E] shadow-sm"
+                  : "text-black/65 dark:text-white/65"
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <RotateCcw className="w-3.5 h-3.5" />
+                Papelera de Recuperación
+              </span>
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Transferencias activas */}
-      {activeTransfers.length > 0 && (
-        <div className="icloud-card p-4 space-y-3 border-[#007AFF]/25">
-          <div className="flex items-center gap-2 text-xs font-semibold text-[#007AFF]">
-            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-            Transferencias activas ({activeTransfers.length})
-          </div>
-          <div className="space-y-2.5">
-            {activeTransfers.map((t, idx) => (
-              <div key={`${t.pairId}-${t.name}-${idx}`} className="space-y-1">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-mono truncate">{t.name}</span>
-                  <span className="text-black/55 dark:text-white/55 shrink-0 ml-2">
-                    {formatSpeed(t.speed)} · {t.percentage.toFixed(0)}%
-                  </span>
-                </div>
-                <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
-                  <div
-                    className="h-full bg-[#007AFF] transition-all duration-300"
-                    style={{ width: `${Math.min(100, t.percentage)}%` }}
-                  />
-                </div>
-              </div>
+      {/* Transferencias activas aisladas del historial (0 re-renders en la lista de 150 filas) */}
+      <ActiveTransfersCard />
+
+      {/* Buscador compartido entre Historial y Papelera */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative flex-1 min-w-52">
+          <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-black/50 dark:text-white/50" />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={
+              subTab === "history"
+                ? "Buscar archivo o carpeta en el historial…"
+                : "Buscar archivo en la Papelera de Recuperación…"
+            }
+            className="icloud-input pl-9 text-xs"
+          />
+        </div>
+
+        {subTab === "history" && (
+          <div className="flex flex-wrap gap-1">
+            {[
+              ["all", "Todos"],
+              ["uploaded", "Subidos"],
+              ["downloaded", "Descargados"],
+              ["deleted", "Eliminados"],
+              ["conflict", "Conflictos"],
+              ["error", "Errores"],
+            ].map(([id, label]) => (
+              <button
+                type="button"
+                key={id}
+                onClick={() => setFilter(id)}
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${
+                  filter === id
+                    ? "bg-[#007AFF] text-white"
+                    : "bg-black/[0.05] dark:bg-white/[0.08] text-black/70 dark:text-white/75"
+                }`}
+              >
+                {label}
+              </button>
             ))}
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {subTab === "history" ? (
-        <div className="space-y-3">
-          {/* Filtros y búsqueda */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative flex-1 min-w-52">
-              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-black/40 dark:text-white/40" />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Buscar archivo o carpeta…"
-                className="icloud-input pl-9 text-xs"
-              />
+        <div className="icloud-card divide-y divide-black/[0.05] dark:divide-white/[0.06] overflow-hidden">
+          {!loadedHistoryOnce && refreshing ? (
+            <div className="p-10 flex items-center justify-center gap-2 text-xs text-black/60 dark:text-white/60">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              Cargando historial…
             </div>
-
-            <div className="flex flex-wrap gap-1">
-              {[
-                ["all", "Todos"],
-                ["uploaded", "Subidos"],
-                ["downloaded", "Descargados"],
-                ["deleted", "Eliminados"],
-                ["conflict", "Conflictos"],
-                ["error", "Errores"],
-              ].map(([id, label]) => (
-                <button
-                  key={id}
-                  onClick={() => setFilter(id)}
-                  className={`px-2.5 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${
-                    filter === id
-                      ? "bg-[#007AFF] text-white"
-                      : "bg-black/[0.05] dark:bg-white/[0.08] text-black/65 dark:text-white/70"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+          ) : activity.length === 0 ? (
+            <div className="p-10 text-center text-xs text-black/60 dark:text-white/60">
+              Todavía no hay eventos registrados con este filtro.
             </div>
-          </div>
-
-          <div className="icloud-card divide-y divide-black/[0.05] dark:divide-white/[0.06] overflow-hidden">
-            {activity.length === 0 ? (
-              <div className="p-10 text-center text-xs text-black/50 dark:text-white/50">
-                Todavía no hay eventos registrados con este filtro.
-              </div>
-            ) : (
-              activity.map((item) => (
-                <div
-                  key={item.id}
-                  className="px-4 py-3 flex items-center justify-between gap-4 text-xs"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <ActionBadgeIcon action={item.action} />
-                    <div className="min-w-0 select-text">
-                      <p className="font-medium truncate font-mono">{item.file_path}</p>
-                      <p className="text-[0.6875rem] text-black/50 dark:text-white/50 truncate">
-                        {item.pair_name}
-                        {item.size_bytes > 0 ? ` · ${formatBytes(item.size_bytes)}` : ""}
-                        {item.message ? ` · ${item.message}` : ""}
-                      </p>
-                    </div>
+          ) : (
+            activity.map((item) => (
+              <div
+                key={item.id}
+                className="px-4 py-3 flex items-center justify-between gap-4 text-xs"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <ActionBadgeIcon action={item.action} />
+                  <div className="min-w-0 select-text">
+                    <p className="font-medium truncate font-mono" title={item.file_path}>
+                      {item.file_path}
+                    </p>
+                    <p
+                      className="text-[0.6875rem] text-black/60 dark:text-white/60 truncate"
+                      title={item.message ?? undefined}
+                    >
+                      {item.pair_name}
+                      {item.size_bytes > 0 ? ` · ${formatBytes(item.size_bytes)}` : ""}
+                      {item.message ? ` · ${item.message}` : ""}
+                    </p>
                   </div>
-                  <span className="text-[0.6875rem] text-black/45 dark:text-white/45 shrink-0">
-                    {formatRelativeTime(item.created_at)}
-                  </span>
                 </div>
-              ))
-            )}
-          </div>
+                <span className="text-[0.6875rem] text-black/60 dark:text-white/60 shrink-0">
+                  {formatRelativeTime(item.created_at)}
+                </span>
+              </div>
+            ))
+          )}
         </div>
       ) : (
         <div className="icloud-card divide-y divide-black/[0.05] dark:divide-white/[0.06] overflow-hidden">
-          {trash.length === 0 ? (
+          {!loadedTrashOnce && refreshing ? (
+            <div className="p-10 flex items-center justify-center gap-2 text-xs text-black/60 dark:text-white/60">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              Cargando Papelera de Recuperación…
+            </div>
+          ) : filteredTrash.length === 0 ? (
             <div className="p-10 text-center space-y-1.5">
-              <RotateCcw className="w-6 h-6 mx-auto text-black/35 dark:text-white/35" />
-              <p className="text-xs font-medium">Tu Papelera de Recuperación está vacía</p>
-              <p className="text-[0.6875rem] text-black/50 dark:text-white/50 max-w-sm mx-auto">
+              <RotateCcw className="w-6 h-6 mx-auto text-black/45 dark:text-white/45" />
+              <p className="text-xs font-medium">
+                {trash.length === 0
+                  ? "Tu Papelera de Recuperación está vacía"
+                  : "Sin coincidencias en la Papelera de Recuperación"}
+              </p>
+              <p className="text-[0.6875rem] text-black/60 dark:text-white/60 max-w-sm mx-auto">
                 Cualquier archivo local desplazado por una sincronización entrante o
                 resolución de conflicto se resguarda automáticamente aquí para restaurarlo en 1 clic.
               </p>
             </div>
           ) : (
-            trash.map((item) => (
+            filteredTrash.map((item) => (
               <div
                 key={item.id}
                 className="px-4 py-3 flex items-center justify-between gap-4 text-xs"
               >
-                <div className="min-w-0">
-                  <p className="font-medium truncate font-mono">
+                <div className="min-w-0 select-text">
+                  <p className="font-medium truncate font-mono" title={item.original_local_path}>
                     {item.original_local_path}
                   </p>
-                  <p className="text-[0.6875rem] text-black/50 dark:text-white/50">
+                  <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
                     {item.pair_name} · {formatBytes(item.size_bytes)} · Resguardado{" "}
                     {formatRelativeTime(item.moved_at)}
                   </p>
                 </div>
                 <button
+                  type="button"
                   disabled={restoringId === item.id}
                   onClick={() => handleRestore(item)}
                   className="icloud-btn-secondary text-xs py-1.5 shrink-0"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Restaurar
+                  {restoringId === item.id ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Restaurando…
+                    </>
+                  ) : (
+                    <>
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Restaurar
+                    </>
+                  )}
                 </button>
               </div>
             ))
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function ActiveTransfersCard() {
+  const liveStats = useAllLiveStats();
+  const activeTransfers = Object.entries(liveStats).flatMap(([pairId, st]) =>
+    st.transferring.map((t) => ({ pairId, ...t }))
+  );
+
+  if (activeTransfers.length === 0) return null;
+
+  return (
+    <div className="icloud-card p-4 space-y-3 border-[#007AFF]/25">
+      <div className="flex items-center gap-2 text-xs font-semibold text-[#007AFF]">
+        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+        Transferencias activas ({activeTransfers.length})
+      </div>
+      <div className="space-y-2.5">
+        {activeTransfers.map((t, idx) => (
+          <div key={`${t.pairId}-${t.name}-${idx}`} className="space-y-1">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-mono truncate" title={t.name}>
+                {t.name}
+              </span>
+              <span className="text-black/60 dark:text-white/60 shrink-0 ml-2">
+                {formatSpeed(t.speed)} · {t.percentage.toFixed(0)}%
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
+              <div
+                className="h-full bg-[#007AFF] transition-all duration-300"
+                style={{ width: `${Math.min(100, t.percentage)}%` }}
+              />
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -279,6 +346,6 @@ function ActionBadgeIcon({ action }: { action: string }) {
     case "conflict":
       return <AlertTriangle className="w-4 h-4 text-red-500 shrink-0" />;
     default:
-      return <History className="w-4 h-4 text-black/45 dark:text-white/45 shrink-0" />;
+      return <History className="w-4 h-4 text-black/55 dark:text-white/55 shrink-0" />;
   }
 }

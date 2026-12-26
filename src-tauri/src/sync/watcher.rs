@@ -1,6 +1,6 @@
 use crate::config::{AppPaths, GlobalSettings, SyncPair};
 use crate::sync::safety::FilterEngine;
-use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind};
+use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -11,45 +11,64 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
 
+struct EchoCacheInner {
+    entries: HashMap<PathBuf, (u64, i64, Instant)>,
+    last_prune: Instant,
+}
+
 /// Caché de supresión de eco por ruta `(path -> (size, mtime_secs, expires_at))`.
 /// Evita que descargas escritas por `rclone` disparen un bucle infinito, SIN perder
 /// ediciones paralelas que el usuario realice sobre *otros* archivos durante un sync activo.
-#[derive(Default)]
 pub struct EchoSuppressionCache {
-    entries: Mutex<HashMap<PathBuf, (u64, i64, Instant)>>,
+    inner: Mutex<EchoCacheInner>,
+}
+
+impl Default for EchoSuppressionCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EchoSuppressionCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Mutex::new(EchoCacheInner {
+                entries: HashMap::new(),
+                last_prune: Instant::now(),
+            }),
+        }
     }
 
     /// Registra los archivos escritos/tocados por `rclone` con un TTL corto (6 s).
+    /// Poda entradas expiradas amortizadamente (evita O(N²) en lotes grandes).
     pub fn record_rclone_touches(&self, paths: &[PathBuf]) {
-        let Ok(mut map) = self.entries.lock() else {
+        let Ok(mut guard) = self.inner.lock() else {
             return;
         };
         let now = Instant::now();
-        map.retain(|_, (_, _, exp)| *exp > now);
+        if guard.entries.len() > 256 || guard.last_prune.elapsed() >= Duration::from_secs(2) {
+            guard.entries.retain(|_, (_, _, exp)| *exp > now);
+            guard.last_prune = now;
+        }
         let ttl = now + Duration::from_secs(6);
 
         for p in paths {
             let (size, mtime) = file_fingerprint(p).unwrap_or((0, 0));
-            map.insert(p.clone(), (size, mtime, ttl));
+            guard.entries.insert(p.clone(), (size, mtime, ttl));
         }
     }
 
     /// Devuelve `true` si el evento corresponde exactamente a la huella escrita por `rclone`.
     pub fn is_echo(&self, path: &Path) -> bool {
-        let Ok(mut map) = self.entries.lock() else {
+        let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
         let now = Instant::now();
-        let Some((cached_size, cached_mtime, exp)) = map.get(path).copied() else {
+        let Some((cached_size, cached_mtime, exp)) = guard.entries.get(path).copied() else {
             return false;
         };
         if exp <= now {
-            map.remove(path);
+            guard.entries.remove(path);
             return false;
         }
         match file_fingerprint(path) {
@@ -85,15 +104,21 @@ pub enum WatcherSignal {
     },
 }
 
+enum WatcherLoopMsg {
+    Fs(notify::Result<Event>),
+    Stop,
+}
+
 struct ActivePairWatcher {
-    stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    msg_tx: std::sync::mpsc::Sender<WatcherLoopMsg>,
     watched_dirs_count: usize,
+    fingerprint: String,
 }
 
 /// Gestiona los observadores `inotify` de todas las carpetas activas:
 /// - Usa `walkdir` filtrando exclusiones (`.git/`, `node_modules/`, etc.) **antes** de registrar watches `NonRecursive`.
-/// - Prioriza `IN_CLOSE_WRITE` + *quiescence check* `(size, mtime)` para no sincronizar archivos a medio escribir.
-/// - Consulta `EchoSuppressionCache` por ruta para no perder ediciones paralelas del usuario.
+/// - Reinicia de forma incremental solo los pares cuya ruta o filtros cambiaron.
+/// - Bloquea en `recv()` con **0 wakeups en reposo** y activa polling de debounce solo mientras hay cambios pendientes.
 pub struct FolderWatcherManager {
     active: Mutex<HashMap<String, ActivePairWatcher>>,
     echo_cache: Arc<EchoSuppressionCache>,
@@ -118,25 +143,48 @@ impl FolderWatcherManager {
             Err(_) => return,
         };
 
-        // Detener todos los actuales y re-registrar limpio (operación rápida y consistente con exclusiones)
-        for (_, mut w) in guard.drain() {
-            if let Some(tx) = w.stop_tx.take() {
-                let _ = tx.send(());
-            }
-        }
-
+        let mut desired: HashMap<String, (&SyncPair, FilterEngine, String)> = HashMap::new();
         for pair in pairs {
             if !pair.enabled {
                 continue;
             }
+            let filters = FilterEngine::compile_for_pair(paths, pair, &settings.global_excludes);
+            let (_, filters_hash) = filters.render_rclone_filters();
+            let fp = format!("{}|{}", pair.local_path, filters_hash);
+            desired.insert(pair.id.clone(), (pair, filters, fp));
+        }
+
+        // Detener solo los watchers eliminados, deshabilitados o cuyo fingerprint cambió
+        let to_remove: Vec<String> = guard
+            .iter()
+            .filter(|(pid, w)| {
+                desired
+                    .get(*pid)
+                    .map(|(_, _, fp)| fp != &w.fingerprint)
+                    .unwrap_or(true)
+            })
+            .map(|(pid, _)| pid.clone())
+            .collect();
+
+        for pid in to_remove {
+            if let Some(w) = guard.remove(&pid) {
+                let _ = w.msg_tx.send(WatcherLoopMsg::Stop);
+            }
+        }
+
+        // Iniciar únicamente los pares nuevos o modificados
+        for (pid, (pair, filters, fp)) in desired {
+            if guard.contains_key(&pid) {
+                continue;
+            }
             if let Some(w) = spawn_pair_watcher(
-                paths.clone(),
                 pair.clone(),
-                settings.global_excludes.clone(),
+                Arc::new(filters),
+                fp,
                 self.echo_cache.clone(),
                 self.signal_tx.clone(),
             ) {
-                guard.insert(pair.id.clone(), w);
+                guard.insert(pid, w);
             }
         }
     }
@@ -151,19 +199,17 @@ impl FolderWatcherManager {
 
     pub fn stop_all(&self) {
         if let Ok(mut guard) = self.active.lock() {
-            for (_, mut w) in guard.drain() {
-                if let Some(tx) = w.stop_tx.take() {
-                    let _ = tx.send(());
-                }
+            for (_, w) in guard.drain() {
+                let _ = w.msg_tx.send(WatcherLoopMsg::Stop);
             }
         }
     }
 }
 
 fn spawn_pair_watcher(
-    paths: AppPaths,
     pair: SyncPair,
-    global_excludes: Vec<String>,
+    filters: Arc<FilterEngine>,
+    fingerprint: String,
     echo_cache: Arc<EchoSuppressionCache>,
     signal_tx: mpsc::UnboundedSender<WatcherSignal>,
 ) -> Option<ActivePairWatcher> {
@@ -172,33 +218,37 @@ fn spawn_pair_watcher(
         return None;
     }
 
-    let filters = Arc::new(FilterEngine::compile_for_pair(&paths, &pair, &global_excludes));
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-
     // Recolectar directorios no excluidos ANTES de crear watches inotify (evita ENOSPC en .git / node_modules)
     let dirs_to_watch = collect_non_excluded_dirs(&root, &root, &filters);
     let watched_dirs_count = dirs_to_watch.len();
 
+    let (msg_tx, msg_rx) = std::sync::mpsc::channel::<WatcherLoopMsg>();
+    let notify_tx = msg_tx.clone();
     let pair_id = pair.id.clone();
+
     std::thread::spawn(move || {
-        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
-        let Ok(mut watcher) = RecommendedWatcher::new(ev_tx, NotifyConfig::default()) else {
+        let Ok(mut watcher) = RecommendedWatcher::new(
+            move |res| {
+                let _ = notify_tx.send(WatcherLoopMsg::Fs(res));
+            },
+            NotifyConfig::default(),
+        ) else {
             warn!("No se pudo inicializar inotify watcher para {}", root.display());
             return;
         };
 
-        let mut hit_limit = false;
+        let mut limit_notified = false;
         for dir in &dirs_to_watch {
             if let Err(err) = watcher.watch(dir, RecursiveMode::NonRecursive) {
                 if is_inotify_limit_error(&err) {
-                    hit_limit = true;
+                    limit_notified = true;
                     break;
                 }
                 debug!("No se pudo vigilar {}: {err}", dir.display());
             }
         }
 
-        if hit_limit {
+        if limit_notified {
             let _ = signal_tx.send(WatcherSignal::WatchLimitReached {
                 pair_id: pair_id.clone(),
                 message: "Se alcanzó el límite del kernel fs.inotify.max_user_watches. Activando sondeo local periódico. Para restaurar tiempo real: sudo sysctl -w fs.inotify.max_user_watches=524288".into(),
@@ -218,17 +268,31 @@ fn spawn_pair_watcher(
         let mut last_event_at: Option<Instant> = None;
 
         loop {
-            if stop_rx.try_recv().is_ok() {
-                break;
-            }
+            // En reposo (sin pendientes): `recv()` bloqueante = 0 wakeups/s.
+            // Con pendientes: `recv_timeout(250ms)` para evaluar quiescence.
+            let next_msg = if pending_paths.is_empty() {
+                match msg_rx.recv() {
+                    Ok(m) => Some(m),
+                    Err(_) => break,
+                }
+            } else {
+                match msg_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(m) => Some(m),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            };
 
-            match ev_rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(Ok(event)) => {
+            match next_msg {
+                Some(WatcherLoopMsg::Stop) => break,
+                Some(WatcherLoopMsg::Fs(Ok(event))) => {
                     if !is_relevant_event_kind(&event.kind) {
                         continue;
                     }
 
                     let is_remove = matches!(event.kind, EventKind::Remove(_));
+                    let is_moved_from =
+                        matches!(event.kind, EventKind::Modify(ModifyKind::Name(RenameMode::From)));
                     // Incluir también carpetas movidas dentro del árbol (IN_MOVED_TO -> Modify(Name))
                     let is_dir_create_or_move = matches!(
                         event.kind,
@@ -239,15 +303,18 @@ fn spawn_pair_watcher(
 
                     for path in event.paths {
                         let rel = path.strip_prefix(&root).unwrap_or(&path);
-                        if filters.is_excluded(rel) || is_temp_editor_file(&path) {
+                        let path_is_dir = path.is_dir();
+                        if filters.is_excluded_entry(rel, path_is_dir) || is_temp_editor_file(&path)
+                        {
                             continue;
                         }
 
                         // Alta dinámica de subcarpetas creadas o movidas (evaluando reglas relativas a `root`)
-                        if is_dir_create_or_move && path.is_dir() {
+                        if is_dir_create_or_move && path_is_dir {
                             for sub in collect_non_excluded_dirs(&path, &root, &filters) {
                                 if let Err(err) = watcher.watch(&sub, RecursiveMode::NonRecursive) {
-                                    if is_inotify_limit_error(&err) {
+                                    if is_inotify_limit_error(&err) && !limit_notified {
+                                        limit_notified = true;
                                         let _ = signal_tx.send(WatcherSignal::WatchLimitReached {
                                             pair_id: pair_id.clone(),
                                             message: "Límite de inotify alcanzado al registrar nueva subcarpeta.".into(),
@@ -263,7 +330,8 @@ fn spawn_pair_watcher(
                             continue;
                         }
 
-                        if is_remove {
+                        // Contar tanto Remove como Move-Out (ej. mover a Papelera desde Nautilus/Dolphin)
+                        if is_remove || (is_moved_from && !path.exists()) {
                             pending_deletes.insert(path.clone());
                         }
                         pending_paths.insert(path.clone(), file_fingerprint(&path));
@@ -274,16 +342,16 @@ fn spawn_pair_watcher(
                         last_event_at = Some(now);
                     }
                 }
-                Ok(Err(err)) => {
-                    if is_inotify_limit_error(&err) {
+                Some(WatcherLoopMsg::Fs(Err(err))) => {
+                    if is_inotify_limit_error(&err) && !limit_notified {
+                        limit_notified = true;
                         let _ = signal_tx.send(WatcherSignal::WatchLimitReached {
                             pair_id: pair_id.clone(),
                             message: "Desbordamiento de cola inotify (Q_OVERFLOW / ENOSPC).".into(),
                         });
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                None => {}
             }
 
             // Quiescence check: si pasaron >= 1.2s desde el último evento (o >= 10s desde el primero),
@@ -339,8 +407,9 @@ fn spawn_pair_watcher(
     });
 
     Some(ActivePairWatcher {
-        stop_tx: Some(stop_tx),
+        msg_tx,
         watched_dirs_count,
+        fingerprint,
     })
 }
 
@@ -391,12 +460,13 @@ fn is_relevant_event_kind(kind: &EventKind) -> bool {
     }
 }
 
-fn is_temp_editor_file(path: &Path) -> bool {
+pub fn is_temp_editor_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     name.ends_with(".tmp")
         || name.ends_with(".part")
+        || name.ends_with(".partial")
         || name.ends_with(".crdownload")
         || name.starts_with(".goutputstream-")
         || name.starts_with(".~lock.")
@@ -466,5 +536,12 @@ mod tests {
         // Si el usuario edita el mismo archivo cambiando su tamaño, ya no es eco
         fs::write(&file_rclone, "desde drive + edicion del usuario").unwrap();
         assert!(!cache.is_echo(&file_rclone));
+    }
+
+    #[test]
+    fn partial_rclone_files_are_ignored_as_temporary() {
+        assert!(is_temp_editor_file(Path::new("/tmp/foto.jpg.abcd1234.partial")));
+        assert!(is_temp_editor_file(Path::new("/tmp/doc.part")));
+        assert!(!is_temp_editor_file(Path::new("/tmp/partial_report.pdf")));
     }
 }

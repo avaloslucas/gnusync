@@ -13,11 +13,11 @@ Cliente de escritorio para Linux que ofrece **sincronización de Google Drive en
 
 ## Instalación rápida (Linux `.AppImage`)
 
-1. Descargá `GNUSync_0.1.0_amd64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/gnusync/releases).
+1. Descargá `GNUSync_0.1.2_amd64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/gnusync/releases).
 2. Dale permisos de ejecución y ejecutalo:
    ```bash
-   chmod +x GNUSync_0.1.0_amd64.AppImage
-   ./GNUSync_0.1.0_amd64.AppImage
+   chmod +x GNUSync_0.1.2_amd64.AppImage
+   ./GNUSync_0.1.2_amd64.AppImage
    ```
    *(Podés integrarlo al menú de aplicaciones de Linux usando [appimage-setup](https://github.com/avaloslucas/appimage-setup)).*
 

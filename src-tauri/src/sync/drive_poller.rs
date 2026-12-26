@@ -31,6 +31,10 @@ impl DriveFolderHierarchyCache {
         self.folders.insert(id, (name, parent_id));
     }
 
+    pub fn remove_folder(&mut self, id: &str) {
+        self.folders.remove(id);
+    }
+
     pub fn rebuild_path_index(&mut self) {
         self.path_to_id.clear();
         let ids: Vec<String> = self.folders.keys().cloned().collect();
@@ -144,6 +148,8 @@ struct DriveFileMeta {
     parents: Vec<String>,
     #[serde(rename = "mimeType")]
     mime_type: Option<String>,
+    #[serde(default)]
+    trashed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,14 +266,19 @@ impl DriveChangesPoller {
         let mut retried_401 = false;
 
         loop {
-            let url = format!(
-                "https://www.googleapis.com/drive/v3/changes?pageToken={}&includeItemsFromAllDrives=false&supportsAllDrives=false&fields=newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,parents,mimeType))",
-                current_token
-            );
-
             let resp = self
                 .client
-                .get(&url)
+                .get("https://www.googleapis.com/drive/v3/changes")
+                .query(&[
+                    ("pageToken", current_token.as_str()),
+                    ("pageSize", "1000"),
+                    ("includeItemsFromAllDrives", "false"),
+                    ("supportsAllDrives", "false"),
+                    (
+                        "fields",
+                        "newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,parents,mimeType,trashed))",
+                    ),
+                ])
                 .bearer_auth(&token)
                 .send()
                 .await
@@ -311,17 +322,21 @@ impl DriveChangesPoller {
                 }
 
                 if let Some(file) = ch.file {
-                    if file.mime_type.as_deref() == Some("application/vnd.google-apps.folder") {
-                        self.cache.upsert_folder(
-                            file.id.clone(),
-                            file.name.clone().unwrap_or_default(),
-                            file.parents.first().cloned(),
-                        );
-                        any_folder_changed = true;
-                    }
-
                     let matched = self.cache.match_pairs_for_parents(&file.parents, pairs);
                     affected_pairs.extend(matched);
+
+                    if file.mime_type.as_deref() == Some("application/vnd.google-apps.folder") {
+                        if file.trashed {
+                            self.cache.remove_folder(&file.id);
+                        } else {
+                            self.cache.upsert_folder(
+                                file.id.clone(),
+                                file.name.clone().unwrap_or_default(),
+                                file.parents.first().cloned(),
+                            );
+                        }
+                        any_folder_changed = true;
+                    }
                 }
             }
 
@@ -378,16 +393,21 @@ impl DriveChangesPoller {
         let mut pages = 0usize;
         while pages < 15 {
             pages += 1;
-            let mut url = String::from(
-                "https://www.googleapis.com/drive/v3/files?q=mimeType%3D'application%2Fvnd.google-apps.folder'%20and%20trashed%3Dfalse&pageSize=1000&fields=nextPageToken,files(id,name,parents)",
-            );
-            if let Some(pt) = &page_token {
-                url.push_str("&pageToken=");
-                url.push_str(pt);
+            let mut query_params: Vec<(&str, &str)> = vec![
+                (
+                    "q",
+                    "mimeType='application/vnd.google-apps.folder' and trashed=false",
+                ),
+                ("pageSize", "1000"),
+                ("fields", "nextPageToken,files(id,name,parents)"),
+            ];
+            if let Some(pt) = page_token.as_deref() {
+                query_params.push(("pageToken", pt));
             }
             let resp = self
                 .client
-                .get(&url)
+                .get("https://www.googleapis.com/drive/v3/files")
+                .query(&query_params)
                 .bearer_auth(token)
                 .send()
                 .await

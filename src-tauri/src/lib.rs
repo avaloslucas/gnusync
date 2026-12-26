@@ -13,10 +13,10 @@ use crate::config::{
 use crate::db::{ActivityEntry, ConflictRecord, HistoryDb, TrashItem};
 use crate::rclone::auth::{
     detect_existing_rclone_drive_remotes, detect_gcloud_status, extract_existing_rclone_remote,
-    mask_client_id, parse_google_client_secret_json, run_browser_oauth_flow, secure_delete_file,
-    setup_gcloud_project_and_drive_api, validate_oauth_pair, write_gdrive_remote,
-    DownloadsOAuthWatcher, ExistingRcloneRemote, GcloudStatus, OAuthClientCredentials,
-    OAuthTokenCoordinator, REMOTE_NAME,
+    mask_client_id, parse_google_client_secret_json, read_stored_oauth_client,
+    run_browser_oauth_flow, secure_delete_file, setup_gcloud_project_and_drive_api,
+    validate_oauth_pair, write_gdrive_remote, DownloadsOAuthWatcher, ExistingRcloneRemote,
+    GcloudStatus, OAuthClientCredentials, OAuthTokenCoordinator, REMOTE_NAME,
 };
 use crate::rclone::parser::SyncStats;
 use crate::rclone::remote::{
@@ -69,6 +69,12 @@ impl UiEventSink for TauriUiSink {
     }
 
     fn emit_stats(&self, pair_id: &str, stats: &SyncStats) {
+        // Evitar despertar WebKitGTK a 1 Hz cuando la ventana está oculta en el System Tray
+        if let Some(win) = self.app.get_webview_window("main") {
+            if !win.is_visible().unwrap_or(false) {
+                return;
+            }
+        }
         let _ = self.app.emit(
             "gnusync:stats",
             LiveStatsPayload {
@@ -141,16 +147,21 @@ async fn get_drive_account_profile(state: State<'_, AppState>) -> Result<DrivePr
     .await
     .map_err(|e| e.to_string())?;
 
-    // Persistir email / nombre actualizados en config.json
+    // Persistir email / nombre en config.json SOLO si realmente cambiaron (evita fsync innecesario)
     let mut cfg = state.coordinator.config.write().await;
     if let Some(acc) = cfg.account.as_mut() {
-        if profile.email.is_some() {
+        let mut changed = false;
+        if profile.email.is_some() && acc.email != profile.email {
             acc.email = profile.email.clone();
+            changed = true;
         }
-        if profile.display_name.is_some() {
+        if profile.display_name.is_some() && acc.display_name != profile.display_name {
             acc.display_name = profile.display_name.clone();
+            changed = true;
         }
-        let _ = save_config_atomic(&state.coordinator.paths, &cfg);
+        if changed {
+            let _ = save_config_atomic(&state.coordinator.paths, &cfg);
+        }
     }
 
     Ok(profile)
@@ -224,6 +235,23 @@ async fn connect_google_drive(
         }
     };
 
+    // No degradar a texto plano en silencio si la cuenta previa estaba cifrada con GNOME Keyring
+    let was_keyring_backed = state
+        .coordinator
+        .config
+        .read()
+        .await
+        .account
+        .as_ref()
+        .map(|a| a.keyring_backed)
+        .unwrap_or(false);
+    if was_keyring_backed && !state.coordinator.secrets.try_reload_from_keyring() {
+        return Err(
+            "GNOME Keyring está bloqueado o no disponible. Desbloqueá el llavero de sesión antes de reconectar para mantener tu rclone.conf cifrado."
+                .into(),
+        );
+    }
+
     run_browser_oauth_flow(
         &state.coordinator.paths,
         &state.coordinator.secrets,
@@ -232,6 +260,8 @@ async fn connect_google_drive(
     )
     .await
     .map_err(|e| e.to_string())?;
+
+    state.coordinator.token_coord.invalidate_cache();
 
     // Eliminación segura por defecto del client_secret_*.json descargado en ~/Descargas
     if secure_delete_source_json {
@@ -248,9 +278,10 @@ async fn connect_google_drive(
     .await
     .ok();
 
+    let new_email = profile.as_ref().and_then(|p| p.email.clone());
     let account = AccountConfig {
         remote_name: REMOTE_NAME.to_string(),
-        email: profile.as_ref().and_then(|p| p.email.clone()),
+        email: new_email.clone(),
         display_name: profile.as_ref().and_then(|p| p.display_name.clone()),
         using_custom_oauth: using_custom,
         client_id_preview: cid_clean.map(mask_client_id),
@@ -260,12 +291,57 @@ async fn connect_google_drive(
 
     {
         let mut cfg = state.coordinator.config.write().await;
+        let prev_email = cfg.account.as_ref().and_then(|a| a.email.clone());
+        let account_switched = match (prev_email.as_deref(), new_email.as_deref()) {
+            (Some(old), Some(new)) => !old.eq_ignore_ascii_case(new),
+            (None, Some(_)) => !cfg.pairs.is_empty(),
+            _ => false,
+        };
+        if account_switched {
+            // Proteger datos locales: limpiar workdirs bisync viejos y pausar pares heredados
+            for p in cfg.pairs.iter_mut() {
+                let _ = std::fs::remove_dir_all(state.coordinator.paths.bisync_workdir(&p.id));
+                p.initialized = false;
+                p.paused = true;
+            }
+        }
         cfg.account = Some(account.clone());
         save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
     }
 
     state.coordinator.on_account_reconnected().await;
     Ok(account)
+}
+
+/// Reconecta en 1 clic la sesión expirada reutilizando automáticamente `client_id` y
+/// `client_secret` ya almacenados en `rclone.conf` (o clave compartida si no tenía propios).
+#[tauri::command]
+async fn reconnect_existing_oauth(state: State<'_, AppState>) -> Result<AccountConfig, String> {
+    let was_keyring_backed = state
+        .coordinator
+        .config
+        .read()
+        .await
+        .account
+        .as_ref()
+        .map(|a| a.keyring_backed)
+        .unwrap_or(false);
+    if was_keyring_backed && !state.coordinator.secrets.try_reload_from_keyring() {
+        return Err(
+            "GNOME Keyring está bloqueado. Desbloqueá tu llavero de sesión y volvé a intentar."
+                .into(),
+        );
+    }
+
+    let stored = read_stored_oauth_client(&state.coordinator.paths, &state.coordinator.secrets)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (cid, csec) = match stored {
+        Some((id, sec)) => (Some(id), Some(sec)),
+        None => (None, None),
+    };
+    connect_google_drive(state, cid, csec, None, false).await
 }
 
 #[tauri::command]
@@ -297,6 +373,8 @@ async fn import_existing_rclone_remote(
         .map_err(|e| e.to_string())?;
     }
 
+    state.coordinator.token_coord.invalidate_cache();
+
     let profile = get_drive_profile(
         &state.coordinator.paths,
         &state.coordinator.secrets,
@@ -305,9 +383,10 @@ async fn import_existing_rclone_remote(
     .await
     .map_err(|e| format!("Credenciales importadas pero falló la verificación en Drive: {e}"))?;
 
+    let new_email = profile.email.clone();
     let account = AccountConfig {
         remote_name: REMOTE_NAME.to_string(),
-        email: profile.email,
+        email: new_email.clone(),
         display_name: profile.display_name,
         using_custom_oauth: using_custom,
         client_id_preview: cid.as_deref().map(mask_client_id),
@@ -317,6 +396,19 @@ async fn import_existing_rclone_remote(
 
     {
         let mut cfg = state.coordinator.config.write().await;
+        let prev_email = cfg.account.as_ref().and_then(|a| a.email.clone());
+        let account_switched = match (prev_email.as_deref(), new_email.as_deref()) {
+            (Some(old), Some(new)) => !old.eq_ignore_ascii_case(new),
+            (None, Some(_)) => !cfg.pairs.is_empty(),
+            _ => false,
+        };
+        if account_switched {
+            for p in cfg.pairs.iter_mut() {
+                let _ = std::fs::remove_dir_all(state.coordinator.paths.bisync_workdir(&p.id));
+                p.initialized = false;
+                p.paused = true;
+            }
+        }
         cfg.account = Some(account.clone());
         save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
     }
@@ -330,6 +422,11 @@ async fn disconnect_account(state: State<'_, AppState>) -> Result<(), String> {
     state.coordinator.on_account_disconnected().await;
     let _ = secure_delete_file(&state.coordinator.paths.rclone_conf_path());
     let mut cfg = state.coordinator.config.write().await;
+    // Limpiar listados bisync de la cuenta desconectada para evitar borrados si se conecta otra cuenta
+    for p in cfg.pairs.iter_mut() {
+        let _ = std::fs::remove_dir_all(state.coordinator.paths.bisync_workdir(&p.id));
+        p.initialized = false;
+    }
     cfg.account = None;
     save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
     Ok(())
@@ -462,6 +559,7 @@ async fn add_sync_pair(
 async fn update_sync_pair(
     state: State<'_, AppState>,
     pair_id: String,
+    name: Option<String>,
     mode: SyncMode,
     protect_deletes: bool,
     excludes: Vec<String>,
@@ -473,6 +571,9 @@ async fn update_sync_pair(
             .iter_mut()
             .find(|p| p.id == pair_id)
             .ok_or_else(|| "Carpeta no encontrada".to_string())?;
+        if let Some(new_name) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            pair.name = new_name.to_string();
+        }
         let changed =
             pair.excludes != excludes || pair.mode != mode || pair.protect_deletes != protect_deletes;
         // Si cambia el modo o se desactiva `protect_deletes` en Bidireccional,
@@ -490,8 +591,8 @@ async fn update_sync_pair(
         (clone, changed)
     };
 
-    state.coordinator.refresh_watchers().await;
     if changed_filters {
+        state.coordinator.refresh_watchers().await;
         state
             .coordinator
             .restart_running_for_filter_change(Some(&pair_id))
@@ -714,6 +815,17 @@ async fn set_ui_scale(state: State<'_, AppState>, scale: u16) -> Result<u16, Str
 }
 
 #[tauri::command]
+async fn set_theme(
+    state: State<'_, AppState>,
+    theme: crate::config::ThemeMode,
+) -> Result<crate::config::ThemeMode, String> {
+    let mut cfg = state.coordinator.config.write().await;
+    cfg.settings.theme = theme.clone();
+    save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
+    Ok(theme)
+}
+
+#[tauri::command]
 async fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
     sync_autostart_entry(enabled).map_err(|e| e.to_string())?;
     let mut cfg = state.coordinator.config.write().await;
@@ -722,18 +834,51 @@ async fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<bool
     Ok(enabled)
 }
 
+fn validate_single_bw_token(token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("off") || t == "0" {
+        return true;
+    }
+    // Acepta sufijos válidos de rclone: B, K, Ki, KB, M, Mi, MB, G, Gi, GB, T, Ti, TB
+    let lower = t.to_lowercase();
+    let suffix_len = if lower.ends_with("ki")
+        || lower.ends_with("kb")
+        || lower.ends_with("mi")
+        || lower.ends_with("mb")
+        || lower.ends_with("gi")
+        || lower.ends_with("gb")
+        || lower.ends_with("ti")
+        || lower.ends_with("tb")
+    {
+        2
+    } else if lower.ends_with('b')
+        || lower.ends_with('k')
+        || lower.ends_with('m')
+        || lower.ends_with('g')
+        || lower.ends_with('t')
+    {
+        1
+    } else {
+        0
+    };
+    let num_part = &lower[..lower.len().saturating_sub(suffix_len)];
+    !num_part.is_empty()
+        && num_part
+            .parse::<f64>()
+            .map(|v| v.is_finite() && v >= 0.0)
+            .unwrap_or(false)
+}
+
 fn validate_bandwidth_limit(bw: &str) -> Result<(), String> {
     let trimmed = bw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
         return Ok(());
     }
-    // Formato estándar de rclone: número (entero o decimal) + sufijo opcional B/K/M/G/T (ej. 10M, 500K, 2.5M)
-    let lower = trimmed.to_lowercase();
-    let num_part = lower
-        .trim_end_matches(|c: char| matches!(c, 'b' | 'k' | 'm' | 'g' | 't'));
-    if num_part.is_empty() || num_part.parse::<f64>().map(|v| !v.is_finite() || v < 0.0).unwrap_or(true) {
+    // Permite formato simple (`10M`, `500Ki`) o asimétrico subida:bajada (`5M:10M`)
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() > 2 || !parts.iter().all(|p| validate_single_bw_token(p)) {
         return Err(format!(
-            "Límite de ancho de banda inválido: '{trimmed}'. Usá un formato como 10M, 500K, 2G o dejalo vacío."
+            "Límite de ancho de banda inválido: '{trimmed}'. Usá un formato como 10M, 500K, 5M:10M o dejalo vacío."
         ));
     }
     Ok(())
@@ -758,22 +903,33 @@ async fn save_settings(
     }
 
     sync_autostart_entry(settings.autostart).map_err(|e| e.to_string())?;
-    let restart_needed = {
+    let (excludes_changed, restart_needed, context_or_poll_changed, poll_changed) = {
         let mut cfg = state.coordinator.config.write().await;
-        let changed = cfg.settings.global_excludes != settings.global_excludes
+        let excl = cfg.settings.global_excludes != settings.global_excludes;
+        let restart = excl
             || cfg.settings.transfers != settings.transfers
             || cfg.settings.drive_chunk_size != settings.drive_chunk_size
             || cfg.settings.bandwidth_limit != settings.bandwidth_limit;
+        let poll = cfg.settings.remote_poll_secs != settings.remote_poll_secs;
+        let ctx_chg = poll
+            || cfg.settings.pause_on_metered != settings.pause_on_metered
+            || cfg.settings.pause_on_low_battery != settings.pause_on_low_battery
+            || cfg.settings.low_battery_threshold != settings.low_battery_threshold;
         cfg.settings = settings.clone();
         save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
-        changed
+        (excl, restart, ctx_chg, poll)
     };
-    state.coordinator.refresh_watchers().await;
+    if excludes_changed {
+        state.coordinator.refresh_watchers().await;
+    }
     if restart_needed {
         state
             .coordinator
             .restart_running_for_filter_change(None)
             .await;
+    }
+    if context_or_poll_changed {
+        state.coordinator.on_settings_updated(poll_changed).await;
     }
     Ok(settings)
 }
@@ -814,10 +970,19 @@ async fn uninstall_appimage_with_setup(
     if remove_app_data {
         state.coordinator.on_account_disconnected().await;
     }
-    let status = uninstall_via_appimage_setup(&state.coordinator.paths, remove_app_data)
-        .await
-        .map_err(|e| e.to_string())?;
+    let res = uninstall_via_appimage_setup(&state.coordinator.paths, remove_app_data).await;
+    let status = match res {
+        Ok(s) => s,
+        Err(e) => {
+            if remove_app_data {
+                state.coordinator.refresh_watchers().await;
+            }
+            return Err(e.to_string());
+        }
+    };
     if remove_app_data {
+        state.coordinator.secrets.delete_keyring_passphrase();
+        state.coordinator.token_coord.invalidate_cache();
         // Limpiar estado en memoria sin volver a escribir config.json en disco
         let mut cfg = state.coordinator.config.write().await;
         *cfg = AppConfig::default();
@@ -1014,6 +1179,7 @@ pub fn run() {
             stop_downloads_oauth_watcher,
             setup_gcloud_project,
             connect_google_drive,
+            reconnect_existing_oauth,
             import_existing_rclone_remote,
             disconnect_account,
             browse_remote_dirs,
@@ -1040,6 +1206,7 @@ pub fn run() {
             list_trash,
             restore_from_trash,
             set_ui_scale,
+            set_theme,
             set_autostart,
             save_settings,
             get_appimage_integration_status,

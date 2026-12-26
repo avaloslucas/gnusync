@@ -232,13 +232,30 @@ impl FilterEngine {
     }
 
     pub fn is_excluded(&self, rel_path: &Path) -> bool {
-        let s = rel_path.to_string_lossy().replace('\\', "/");
+        self.is_excluded_entry(rel_path, true)
+    }
+
+    /// Versión optimizada para recorridos `WalkDir`: evita alocar `format!("{clean}/")`
+    /// en archivos regulares y evita `.replace('\\', "/")` en Unix.
+    pub fn is_excluded_entry(&self, rel_path: &Path, is_dir: bool) -> bool {
+        let s = rel_path.to_string_lossy();
+        #[cfg(unix)]
         let clean = s.trim_start_matches('/');
+        #[cfg(not(unix))]
+        let replaced = s.replace('\\', "/");
+        #[cfg(not(unix))]
+        let clean = replaced.trim_start_matches('/');
         if clean.is_empty() {
             return false;
         }
-        self.globset.is_match(clean)
-            || self.globset.is_match(format!("{clean}/"))
+        if self.globset.is_match(clean) {
+            return true;
+        }
+        if is_dir {
+            self.globset.is_match(format!("{clean}/"))
+        } else {
+            false
+        }
     }
 
     pub fn matching_rule(&self, rel_path: &Path) -> Option<FilterRule> {
@@ -290,6 +307,12 @@ impl FilterEngine {
     pub fn write_filter_file(&self, paths: &AppPaths, pair_id: &str) -> Result<(PathBuf, String), std::io::Error> {
         let (content, hash) = self.render_rclone_filters();
         let file = paths.filter_file_path(pair_id);
+        // Evitar fsync redundante si el archivo de filtros ya existe con contenido idéntico
+        if let Ok(existing) = fs::read_to_string(&file) {
+            if existing == content {
+                return Ok((file, hash));
+            }
+        }
         atomic_write(&file, content.as_bytes(), Some(0o600))?;
         Ok((file, hash))
     }
@@ -396,11 +419,56 @@ fn expand_rclone_pattern_for_globset(pattern: &str) -> Vec<String> {
     out
 }
 
-/// Cuenta archivos locales (no excluidos) y omitidos, además de devolver `st_dev` del directorio.
-pub fn inspect_local_folder(
+/// Chequeo pre-sync ultrarrápido (<1 ms): verifica existencia, `st_dev` y corta el `WalkDir`
+/// apenas encuentra el primer archivo regular no excluido (cuando `require_non_empty` es `true`).
+pub fn quick_check_local_folder(
     local_path: &Path,
     filters: &FilterEngine,
-) -> Result<(u64, u64, u64), SanityBlockReason> {
+    require_non_empty: bool,
+) -> Result<(u64, u64), SanityBlockReason> {
+    let meta = fs::metadata(local_path)
+        .map_err(|_| SanityBlockReason::LocalMissing(local_path.to_string_lossy().to_string()))?;
+    if !meta.is_dir() {
+        return Err(SanityBlockReason::LocalMissing(
+            local_path.to_string_lossy().to_string(),
+        ));
+    }
+    let dev_id = meta.dev();
+    if !require_non_empty {
+        return Ok((1, dev_id));
+    }
+
+    let mut it = WalkDir::new(local_path).same_file_system(true).into_iter();
+    while let Some(entry_res) = it.next() {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if entry.path() == local_path {
+            continue;
+        }
+        let is_dir = entry.file_type().is_dir();
+        let rel = entry.path().strip_prefix(local_path).unwrap_or(entry.path());
+        if filters.is_excluded_entry(rel, is_dir) {
+            if is_dir {
+                it.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.file_type().is_file() {
+            return Ok((1, dev_id));
+        }
+    }
+
+    Ok((0, dev_id))
+}
+
+/// Recorrido único post-sync: cuenta archivos sincronizables/excluidos, obtiene `st_dev` y
+/// opcionalmente detecta archivos `.conflict-` en la misma pasada `WalkDir` (`same_file_system`).
+pub fn inspect_local_folder_and_conflicts(
+    local_path: &Path,
+    filters: &FilterEngine,
+    scan_conflicts: bool,
+) -> Result<(u64, u64, u64, Vec<(String, String, PathBuf, PathBuf)>), SanityBlockReason> {
     let meta = fs::metadata(local_path)
         .map_err(|_| SanityBlockReason::LocalMissing(local_path.to_string_lossy().to_string()))?;
     if !meta.is_dir() {
@@ -411,6 +479,7 @@ pub fn inspect_local_folder(
     let dev_id = meta.dev();
     let mut synced_files = 0u64;
     let mut excluded_files = 0u64;
+    let mut conflicts = Vec::new();
 
     let mut it = WalkDir::new(local_path).same_file_system(true).into_iter();
     while let Some(entry_res) = it.next() {
@@ -420,20 +489,44 @@ pub fn inspect_local_folder(
         if entry.path() == local_path {
             continue;
         }
+        let is_dir = entry.file_type().is_dir();
         let rel = entry.path().strip_prefix(local_path).unwrap_or(entry.path());
-        if filters.is_excluded(rel) {
+        if filters.is_excluded_entry(rel, is_dir) {
             excluded_files += 1;
-            if entry.file_type().is_dir() {
+            if is_dir {
                 it.skip_current_dir();
             }
             continue;
         }
         if entry.file_type().is_file() {
             synced_files += 1;
+            if scan_conflicts {
+                let name = entry.file_name().to_string_lossy();
+                if let Some(orig_name) = strip_conflict_suffix(&name) {
+                    let orig_path = entry.path().with_file_name(&orig_name);
+                    let orig_rel = orig_path
+                        .strip_prefix(local_path)
+                        .unwrap_or(&orig_path)
+                        .to_string_lossy()
+                        .to_string();
+                    let conf_rel = rel.to_string_lossy().to_string();
+                    conflicts.push((orig_rel, conf_rel, orig_path, entry.path().to_path_buf()));
+                }
+            }
         }
     }
 
-    Ok((synced_files, excluded_files, dev_id))
+    Ok((synced_files, excluded_files, dev_id, conflicts))
+}
+
+/// Cuenta archivos locales (no excluidos) y omitidos, además de devolver `st_dev` del directorio.
+pub fn inspect_local_folder(
+    local_path: &Path,
+    filters: &FilterEngine,
+) -> Result<(u64, u64, u64), SanityBlockReason> {
+    let (synced, excluded, dev_id, _) =
+        inspect_local_folder_and_conflicts(local_path, filters, false)?;
+    Ok((synced, excluded, dev_id))
 }
 
 /// Capa 2 — Disyuntor contra carpetas vaciadas súbitamente o discos externos desmontados.
@@ -520,6 +613,28 @@ pub fn evaluate_dry_run_safety(
     known_files: u64,
     settings: &GlobalSettings,
 ) -> Option<PendingSafetyApproval> {
+    evaluate_dry_run_safety_inner(pair, changes, known_files, settings, false)
+}
+
+/// Variante usada cuando `rclone` YA abortó por `--max-delete`: construye siempre
+/// un `PendingSafetyApproval` aprobable si el dry-run arrojó al menos 1 borrado
+/// (evitando deadlocks si `local_count` creció respecto a `last_known_file_count`).
+pub fn evaluate_dry_run_safety_after_rclone_abort(
+    pair: &SyncPair,
+    changes: &[DryRunChange],
+    known_files: u64,
+    settings: &GlobalSettings,
+) -> Option<PendingSafetyApproval> {
+    evaluate_dry_run_safety_inner(pair, changes, known_files, settings, true)
+}
+
+fn evaluate_dry_run_safety_inner(
+    pair: &SyncPair,
+    changes: &[DryRunChange],
+    known_files: u64,
+    settings: &GlobalSettings,
+    force_on_any_delete: bool,
+) -> Option<PendingSafetyApproval> {
     let deletes: Vec<DryRunChange> = changes
         .iter()
         .filter(|c| c.action == "delete")
@@ -537,7 +652,7 @@ pub fn evaluate_dry_run_safety(
     let exceeds_count = delete_count as u64 > settings.max_delete_count;
     let exceeds_pct = known_files > 5 && delete_percent > settings.max_delete_percent as f64;
 
-    if !exceeds_count && !exceeds_pct {
+    if !force_on_any_delete && !exceeds_count && !exceeds_pct {
         return None;
     }
 
@@ -722,7 +837,8 @@ pub fn resolve_exdev_safe_backup_dir(
     Ok(None)
 }
 
-/// Escanea el directorio de backup recién usado por `rclone` y registra cada archivo desplazado en SQLite.
+/// Escanea el directorio de backup recién usado por `rclone` y registra todos los archivos
+/// desplazados en una única transacción SQLite.
 pub fn index_backup_dir_items(
     db: &HistoryDb,
     pair: &SyncPair,
@@ -731,7 +847,8 @@ pub fn index_backup_dir_items(
     if !backup_dir.is_dir() {
         return 0;
     }
-    let mut count = 0;
+    let moved_at = Utc::now().to_rfc3339();
+    let mut batch = Vec::new();
     for entry in WalkDir::new(backup_dir).into_iter().filter_map(Result::ok) {
         if !entry.file_type().is_file() {
             continue;
@@ -739,20 +856,18 @@ pub fn index_backup_dir_items(
         let rel = entry.path().strip_prefix(backup_dir).unwrap_or(entry.path());
         let orig_local = Path::new(&pair.local_path).join(rel);
         let size = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
-        if db
-            .record_trash_item(
-                &pair.id,
-                &pair.name,
-                &orig_local.to_string_lossy(),
-                &entry.path().to_string_lossy(),
-                size,
-            )
-            .is_ok()
-        {
-            count += 1;
-        }
+        batch.push(TrashItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            pair_id: pair.id.clone(),
+            pair_name: pair.name.clone(),
+            original_local_path: orig_local.to_string_lossy().to_string(),
+            backup_path: entry.path().to_string_lossy().to_string(),
+            size_bytes: size,
+            moved_at: moved_at.clone(),
+            restored: false,
+        });
     }
-    count
+    db.record_trash_items_batch(&batch).unwrap_or(0)
 }
 
 /// Elimina el directorio de backup timestamped si quedó vacío tras el sync
@@ -925,14 +1040,18 @@ pub fn resolve_conflict_on_disk(
                 .map_err(|e| e.to_string())?;
         }
         ConflictResolutionChoice::KeepDrive => {
+            if !conf_p.is_file() {
+                return Err(format!(
+                    "No se encontró el archivo alternativo en conflicto ({}). No se modificó tu archivo principal por seguridad.",
+                    conf_p.display()
+                ));
+            }
             if local_p.is_file() {
                 move_to_recovery_trash(paths, db, pair, local_p)?;
             }
-            if conf_p.is_file() {
-                if fs::rename(conf_p, local_p).is_err() {
-                    fs::copy(conf_p, local_p).map_err(|e| e.to_string())?;
-                    let _ = fs::remove_file(conf_p);
-                }
+            if fs::rename(conf_p, local_p).is_err() {
+                fs::copy(conf_p, local_p).map_err(|e| e.to_string())?;
+                let _ = fs::remove_file(conf_p);
             }
             db.mark_conflict_resolved(&conflict.id)
                 .map_err(|e| e.to_string())?;
@@ -971,7 +1090,11 @@ fn move_to_recovery_trash(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("archivo");
-    let dest = backup_root.join(fname);
+    let mut dest = backup_root.join(fname);
+    if dest.exists() {
+        let unique = uuid::Uuid::new_v4().to_string();
+        dest = backup_root.join(format!("{}-{fname}", &unique[..8]));
+    }
     let size = fs::metadata(file_path).map(|m| m.len() as i64).unwrap_or(0);
 
     if fs::rename(file_path, &dest).is_err() {
@@ -992,36 +1115,9 @@ fn move_to_recovery_trash(
 /// Detecta archivos con sufijo `.conflict-` creados por `rclone bisync` en la carpeta local.
 pub fn scan_local_conflict_files(pair: &SyncPair, filters: &FilterEngine) -> Vec<(String, String, PathBuf, PathBuf)> {
     let base = Path::new(&pair.local_path);
-    let mut found = Vec::new();
-    let mut it = WalkDir::new(base).into_iter();
-    while let Some(entry_res) = it.next() {
-        let Ok(entry) = entry_res else { continue };
-        if entry.path() == base {
-            continue;
-        }
-        let rel = entry.path().strip_prefix(base).unwrap_or(entry.path());
-        if filters.is_excluded(rel) {
-            if entry.file_type().is_dir() {
-                it.skip_current_dir();
-            }
-            continue;
-        }
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy();
-        if let Some(orig_name) = strip_conflict_suffix(&name) {
-            let orig_path = entry.path().with_file_name(&orig_name);
-            let orig_rel = orig_path
-                .strip_prefix(base)
-                .unwrap_or(&orig_path)
-                .to_string_lossy()
-                .to_string();
-            let conf_rel = rel.to_string_lossy().to_string();
-            found.push((orig_rel, conf_rel, orig_path, entry.path().to_path_buf()));
-        }
-    }
-    found
+    inspect_local_folder_and_conflicts(base, filters, true)
+        .map(|(_, _, _, conflicts)| conflicts)
+        .unwrap_or_default()
 }
 
 fn build_keep_both_target_path(conflict_path: &Path) -> PathBuf {
@@ -1061,18 +1157,53 @@ fn build_keep_both_target_path(conflict_path: &Path) -> PathBuf {
     conflict_path.with_file_name(fallback_name)
 }
 
-fn strip_conflict_suffix(filename: &str) -> Option<String> {
-    // Soporta formatos de rclone bisync:
-    // "nota.conflict-2026-12-24.md", "nota.md.conflict-2026-12-24", "nota.conflict1.md"
+pub fn strip_conflict_suffix(filename: &str) -> Option<String> {
+    // Solo reconoce sufijos genuinos de `rclone bisync`:
+    // - `.conflict-YYYY-MM-DD` (configurado con `--conflict-suffix conflict-{DateOnly}`)
+    // - `.conflict<dígitos>` (fallback clásico de rclone, ej. `.conflict1.md`)
+    // Evita falsos positivos en archivos legítimos del usuario como `git.conflict.md`.
     let idx = filename.find(".conflict")?;
+    if idx == 0 {
+        return None;
+    }
     let prefix = &filename[..idx];
     let after = &filename[idx + ".conflict".len()..];
-    // Avanzar después de `-YYYY-MM-DD` o dígitos hasta el siguiente `.` (extensión)
-    if let Some(dot_pos) = after.find('.') {
-        let ext = &after[dot_pos..];
-        Some(format!("{prefix}{ext}"))
+
+    let rest = if let Some(dated) = after.strip_prefix('-') {
+        // Exigir fecha YYYY-MM-DD (10 chars)
+        let bytes = dated.as_bytes();
+        if bytes.len() >= 10
+            && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+            && bytes[4] == b'-'
+            && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+            && bytes[7] == b'-'
+            && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+        {
+            // Permitir opcionalmente sufijo numérico extra (ej. `-2026-12-24-1`)
+            let tail = &dated[10..];
+            let extra_digits = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || *b == b'-')
+                .count();
+            &tail[extra_digits..]
+        } else {
+            return None;
+        }
     } else {
+        // Exigir al menos 1 dígito inmediato (ej. `.conflict1.md`)
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        &after[digits..]
+    };
+
+    if rest.is_empty() {
         Some(prefix.to_string())
+    } else if rest.starts_with('.') {
+        Some(format!("{prefix}{rest}"))
+    } else {
+        None
     }
 }
 
@@ -1355,5 +1486,102 @@ mod tests {
             rendered.contains("- .*/**\n"),
             "debe emitir regla de directorio para rclone: {rendered}"
         );
+    }
+
+    #[test]
+    fn strip_conflict_suffix_ignores_normal_user_files_and_matches_rclone_formats() {
+        assert_eq!(strip_conflict_suffix("git.conflict.md"), None);
+        assert_eq!(strip_conflict_suffix("my.conflict.notes.txt"), None);
+        assert_eq!(
+            strip_conflict_suffix("nota.conflict-2026-12-25.md"),
+            Some("nota.md".into())
+        );
+        assert_eq!(
+            strip_conflict_suffix("nota.md.conflict-2026-12-25"),
+            Some("nota.md".into())
+        );
+        assert_eq!(
+            strip_conflict_suffix("doc.conflict1.pdf"),
+            Some("doc.pdf".into())
+        );
+    }
+
+    #[test]
+    fn keep_drive_preserves_local_file_if_conflict_file_is_missing() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        paths.ensure_dirs().unwrap();
+        let db = HistoryDb::open(&paths.history_db_path()).unwrap();
+        let local_dir = tmp.path().join("docs");
+        fs::create_dir_all(&local_dir).unwrap();
+        let orig = local_dir.join("importante.txt");
+        let missing_conf = local_dir.join("importante.conflict-2026-12-25.txt");
+        fs::write(&orig, "contenido valioso").unwrap();
+
+        let pair = SyncPair::new(
+            "Docs".into(),
+            local_dir.to_string_lossy().to_string(),
+            "Docs".into(),
+            SyncMode::Bidirectional,
+            false,
+            vec![],
+        );
+        let (rec, _) = db
+            .record_conflict(
+                &pair.id,
+                &pair.name,
+                "importante.txt",
+                "importante.conflict-2026-12-25.txt",
+                &orig.to_string_lossy(),
+                &missing_conf.to_string_lossy(),
+            )
+            .unwrap();
+
+        let err = resolve_conflict_on_disk(
+            &paths,
+            &db,
+            &pair,
+            &rec,
+            ConflictResolutionChoice::KeepDrive,
+        );
+        assert!(err.is_err(), "debe fallar si el archivo alternativo no existe");
+        assert!(orig.exists(), "no debe haber movido el archivo principal a papelera");
+        assert_eq!(fs::read_to_string(&orig).unwrap(), "contenido valioso");
+    }
+
+    #[test]
+    fn evaluate_dry_run_after_rclone_abort_always_builds_approvable_pending() {
+        let pair = SyncPair::new(
+            "Docs".into(),
+            "/tmp/docs".into(),
+            "Docs".into(),
+            SyncMode::Bidirectional,
+            false,
+            vec![],
+        );
+        let settings = GlobalSettings::default();
+        let changes = vec![
+            DryRunChange {
+                action: "delete".into(),
+                side: DryRunSide::Remote,
+                path: "a.txt".into(),
+            },
+            DryRunChange {
+                action: "delete".into(),
+                side: DryRunSide::Remote,
+                path: "b.txt".into(),
+            },
+        ];
+        // Con known_files=25 y 2 borrados (8% < 15%), evaluate normal devuelve None,
+        // pero tras aborto real de rclone debe devolver aprobación válida (no circuit_breaker).
+        assert!(evaluate_dry_run_safety(&pair, &changes, 25, &settings).is_none());
+        let pending = evaluate_dry_run_safety_after_rclone_abort(&pair, &changes, 25, &settings)
+            .expect("debe crear PendingSafetyApproval aprobable");
+        assert!(!pending.is_circuit_breaker);
+        assert_eq!(pending.delete_count, 2);
     }
 }

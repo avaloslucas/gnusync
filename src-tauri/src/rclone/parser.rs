@@ -80,8 +80,16 @@ pub fn is_auth_expired_text(text: &str) -> bool {
         || lower.contains("oauth2: cannot fetch token")
 }
 
+pub fn is_all_files_changed_text(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("all files were changed")
+}
+
 pub fn is_max_delete_text(text: &str) -> bool {
     let lower = text.to_lowercase();
+    if lower.contains("all files were changed") {
+        return false;
+    }
     lower.contains("too many deletes")
         || lower.contains("max-delete")
         || lower.contains("safety abort")
@@ -375,6 +383,13 @@ mod tests {
             parse_json_log_line(max_del),
             Some(RcloneLogEvent::MaxDeleteExceeded(_))
         ));
+
+        let all_changed = r#"{"level":"error","msg":"ERROR : Safety abort: all files were changed on Path1. Run with --force if desired."}"#;
+        assert!(matches!(
+            parse_json_log_line(all_changed),
+            Some(RcloneLogEvent::Error(_))
+        ));
+        assert!(is_all_files_changed_text("Safety abort: all files were changed"));
 
         let expired = r#"{"level":"error","msg":"oauth2: cannot fetch token: 400 Bad Request Response: {\"error\":\"invalid_grant\"}"}"#;
         assert!(matches!(

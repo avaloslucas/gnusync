@@ -1,8 +1,21 @@
 use crate::config::AppPaths;
 use crate::rclone::auth::{OAuthTokenCoordinator, REMOTE_NAME};
-use crate::rclone::{run_rclone_capture, RcloneError};
+use crate::rclone::{build_rclone_command, run_rclone_capture, RcloneError};
 use crate::system::secrets::SecretManager;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriveQuota {
@@ -73,59 +86,74 @@ pub async fn get_drive_quota(
     })
 }
 
-/// Obtiene email, nombre y cuota real desde Google Drive API `about?fields=user,storageQuota`
-/// con fallback automático a `rclone about --json`.
+/// Obtiene email, nombre y cuota real en una ÚNICA llamada HTTP a Google Drive API
+/// (`about?fields=user,storageQuota`) usando el token cacheado (0 spawns de rclone),
+/// con fallback automático a `rclone about --json` si falla la petición directa.
 pub async fn get_drive_profile(
     paths: &AppPaths,
     secrets: &SecretManager,
     token_coord: &OAuthTokenCoordinator,
 ) -> Result<DriveProfile, RcloneError> {
-    let quota = get_drive_quota(paths, secrets).await?;
-
-    let mut email = None;
-    let mut display_name = None;
-    let mut photo_link = None;
-
     if let Ok(token) = token_coord
         .get_valid_access_token(paths, secrets, false)
         .await
     {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        if let Ok(resp) = client
-            .get("https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,photoLink)")
+        if let Ok(resp) = shared_http_client()
+            .get("https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,photoLink),storageQuota(limit,usage,usageInDriveTrash)")
             .bearer_auth(&token)
             .send()
             .await
         {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    if let Some(user) = val.get("user") {
-                        email = user
-                            .get("emailAddress")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        display_name = user
-                            .get("displayName")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        photo_link = user
-                            .get("photoLink")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
+                    let user = val.get("user");
+                    let email = user
+                        .and_then(|u| u.get("emailAddress"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let display_name = user
+                        .and_then(|u| u.get("displayName"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let photo_link = user
+                        .and_then(|u| u.get("photoLink"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+
+                    if let Some(sq) = val.get("storageQuota") {
+                        let parse_u64 = |k: &str| {
+                            sq.get(k)
+                                .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+                        };
+                        let total = parse_u64("limit");
+                        let used = parse_u64("usage");
+                        let trashed = parse_u64("usageInDriveTrash");
+                        let free = match (total, used) {
+                            (Some(t), Some(u)) => Some(t.saturating_sub(u)),
+                            _ => None,
+                        };
+                        return Ok(DriveProfile {
+                            email,
+                            display_name,
+                            photo_link,
+                            quota: DriveQuota {
+                                total,
+                                used,
+                                trashed,
+                                free,
+                            },
+                        });
                     }
                 }
             }
         }
     }
 
+    let quota = get_drive_quota(paths, secrets).await?;
     Ok(DriveProfile {
-        email,
-        display_name,
-        photo_link,
+        email: None,
+        display_name: None,
+        photo_link: None,
         quota,
     })
 }
@@ -242,38 +270,52 @@ pub async fn count_remote_google_docs(
     Ok(count)
 }
 
-/// Comprueba si una carpeta remota existe y cuenta archivos no-gdoc (para el disyuntor de vaciado).
+/// Comprueba con corte temprano si una carpeta remota existe y contiene al menos 1 archivo
+/// regular (no-gdoc) para el disyuntor de vaciado Capa 2.
+/// Streamea `rclone lsf` (sin `--fast-list`, para emitir el primer archivo en <300ms) y
+/// termina el proceso apenas encuentra 1 línea → ahorra 5–25s y ~100 MB RAM por sync.
+/// Devuelve `Ok(Some(1))` si tiene archivos, `Ok(Some(0))` si existe pero está vacía,
+/// `Ok(None)` si el directorio remoto aún no existe.
 pub async fn count_remote_regular_files(
     paths: &AppPaths,
     secrets: &SecretManager,
     remote_target: &str,
 ) -> Result<Option<u64>, RcloneError> {
-    let raw = match run_rclone_capture(
-        paths,
-        secrets,
-        &[
-            "lsjson".to_string(),
-            remote_target.to_string(),
-            "--recursive".to_string(),
-            "--fast-list".to_string(),
-            "--files-only".to_string(),
-            "--drive-skip-gdocs".to_string(),
-            "--no-modtime".to_string(),
-            "--no-mimetype".to_string(),
-        ],
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(RcloneError::CommandFailed { message, .. })
-            if message.to_lowercase().contains("directory not found") =>
-        {
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    };
+    let args = vec![
+        "lsf".to_string(),
+        remote_target.to_string(),
+        "--recursive".to_string(),
+        "--files-only".to_string(),
+        "--drive-skip-gdocs".to_string(),
+    ];
+    let mut cmd = build_rclone_command(paths, secrets, &args)?;
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| RcloneError::Parse("No se pudo leer stdout de rclone lsf".into()))?;
+    let mut reader = BufReader::new(stdout).lines();
 
-    let items: Vec<serde_json::Value> =
-        serde_json::from_str(&raw).map_err(|e| RcloneError::Parse(e.to_string()))?;
-    Ok(Some(items.len() as u64))
+    while let Some(line) = reader.next_line().await? {
+        if !line.trim().is_empty() {
+            // Al menos 1 archivo regular encontrado: corte temprano inmediato
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Ok(Some(1));
+        }
+    }
+
+    let output = child.wait_with_output().await?;
+    if output.status.success() {
+        return Ok(Some(0));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    if stderr.contains("directory not found") || stderr.contains("not found") {
+        return Ok(None);
+    }
+    Err(RcloneError::CommandFailed {
+        code: output.status.code(),
+        message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    })
 }

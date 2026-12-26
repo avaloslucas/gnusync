@@ -492,6 +492,7 @@ pub async fn install_via_appimage_setup(
         .arg(&current)
         .arg("--name")
         .arg("GNUSync")
+        .env_remove("LD_LIBRARY_PATH")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -580,6 +581,7 @@ pub async fn uninstall_via_appimage_setup(
     let mut child = Command::new(&setup_bin)
         .arg("--uninstall")
         .arg(&target)
+        .env_remove("LD_LIBRARY_PATH")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -663,8 +665,8 @@ mod tests {
 
     #[test]
     fn desktop_entry_contains_minimized_and_wmclass() {
-        let text = render_desktop_entry(Path::new("/home/user/AppImages/GNUSync.AppImage"), true);
-        assert!(text.contains("Exec=\"/home/user/AppImages/GNUSync.AppImage\" --minimized"));
+        let text = render_desktop_entry(Path::new("/home/lucas/AppImages/GNUSync.AppImage"), true);
+        assert!(text.contains("Exec=\"/home/lucas/AppImages/GNUSync.AppImage\" --minimized"));
         assert!(text.contains("StartupWMClass=org.gnusync.app"));
         assert!(text.contains("X-GNOME-Autostart-Delay=3"));
     }
@@ -681,7 +683,7 @@ mod tests {
         let desktop = tmp.path().join("appimage-setup-gnusync.desktop");
         fs::write(
             &desktop,
-            "[Desktop Entry]\nType=Application\nName=GNUSync\nExec=\"/home/user/AppImages/GNUSync.AppImage\"\nIcon=/nonexistent/icon.png\nStartupWMClass=gnusync\n",
+            "[Desktop Entry]\nType=Application\nName=GNUSync\nExec=\"/home/lucas/AppImages/GNUSync.AppImage\"\nIcon=/nonexistent/icon.png\nStartupWMClass=gnusync\n",
         )
         .unwrap();
         assert!(patch_appimage_setup_desktop_entry(

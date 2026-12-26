@@ -198,6 +198,7 @@ pub fn default_global_excludes() -> Vec<String> {
         "Thumbs.db".to_string(),
         "*.tmp".to_string(),
         "*.part".to_string(),
+        "*.partial".to_string(),
         "*.crdownload".to_string(),
         ".goutputstream-*".to_string(),
         ".~lock.*".to_string(),

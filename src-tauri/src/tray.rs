@@ -7,7 +7,15 @@ use tauri::{AppHandle, Manager, Runtime};
 
 pub const TRAY_ID: &str = "gnusync-tray";
 
-static LAST_TRAY_VISUAL: Mutex<Option<TrayVisualState>> = Mutex::new(None);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrayRenderSignature {
+    visual: TrayVisualState,
+    tooltip: String,
+    is_paused: bool,
+    recent_ids: Vec<String>,
+}
+
+static LAST_TRAY_STATE: Mutex<Option<TrayRenderSignature>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayVisualState {
@@ -250,8 +258,13 @@ pub fn setup_tray<R: Runtime>(
         })
         .build(app)?;
 
-    if let Ok(mut guard) = LAST_TRAY_VISUAL.lock() {
-        *guard = Some(TrayVisualState::Idle);
+    if let Ok(mut guard) = LAST_TRAY_STATE.lock() {
+        *guard = Some(TrayRenderSignature {
+            visual: TrayVisualState::Idle,
+            tooltip: "GNUSync · Al día".into(),
+            is_paused: false,
+            recent_ids: Vec::new(),
+        });
     }
 
     Ok(())
@@ -262,29 +275,43 @@ pub fn update_tray_from_snapshot<R: Runtime>(app: &AppHandle<R>, snap: &GlobalSy
         return;
     };
     let (visual, tooltip) = infer_visual_state(snap);
+    let is_paused = snap.global_paused || snap.context_paused_reason.is_some();
+    let recent_ids: Vec<String> = snap
+        .recent_activity
+        .iter()
+        .take(3)
+        .map(|a| a.id.clone())
+        .collect();
 
-    // Solo reescribir el PNG temporal del tray cuando cambia el estado visual:
-    // evita la condición de carrera en `libayatana-appindicator3` donde borrar/recrear
-    // el archivo PNG en cada tick de progreso deja el ícono en blanco.
-    let should_update_icon = LAST_TRAY_VISUAL
+    let next_sig = TrayRenderSignature {
+        visual,
+        tooltip: tooltip.clone(),
+        is_paused,
+        recent_ids,
+    };
+
+    // Deduplicar tanto el ícono PNG temporal como la reconstrucción del menú GTK/dbusmenu
+    let (icon_changed, menu_or_tooltip_changed) = LAST_TRAY_STATE
         .lock()
         .map(|mut guard| {
-            if *guard != Some(visual) {
-                *guard = Some(visual);
-                true
-            } else {
-                false
+            let icon_diff = guard.as_ref().map(|g| g.visual != visual).unwrap_or(true);
+            let full_diff = guard.as_ref() != Some(&next_sig);
+            if full_diff {
+                *guard = Some(next_sig);
             }
+            (icon_diff, full_diff)
         })
-        .unwrap_or(true);
+        .unwrap_or((true, true));
 
-    if should_update_icon {
+    if icon_changed {
         if let Ok(icon) = load_tray_icon(visual) {
             let _ = tray.set_icon(Some(icon));
         }
     }
-    let _ = tray.set_tooltip(Some(&tooltip));
-    if let Ok(menu) = build_tray_menu(app, Some(snap)) {
-        let _ = tray.set_menu(Some(menu));
+    if menu_or_tooltip_changed {
+        let _ = tray.set_tooltip(Some(&tooltip));
+        if let Ok(menu) = build_tray_menu(app, Some(snap)) {
+            let _ = tray.set_menu(Some(menu));
+        }
     }
 }

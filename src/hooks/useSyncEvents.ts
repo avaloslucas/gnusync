@@ -1,70 +1,113 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { pruneInactiveLiveStats, setPairLiveStats } from "./liveStatsStore";
 import type {
   BootstrapPayload,
   DriveProfile,
+  GlobalSettings,
   GlobalSyncSnapshot,
   OAuthClientCredentials,
   SyncStats,
   ThemeMode,
 } from "../types/gnusync";
 
+export interface ToastItem {
+  id: number;
+  kind: "info" | "success" | "warn" | "error";
+  text: string;
+}
+
+const PROFILE_TTL_MS = 5 * 60 * 1000;
+
 export function useGNUSync() {
   const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [profile, setProfile] = useState<DriveProfile | null>(null);
   const [profileError, setProfileError] = useState(false);
-  const [liveStats, setLiveStats] = useState<Record<string, SyncStats>>({});
   const [detectedOAuthJson, setDetectedOAuthJson] = useState<OAuthClientCredentials | null>(null);
-  const [toast, setToast] = useState<{ kind: "info" | "success" | "warn" | "error"; text: string } | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [loading, setLoading] = useState(true);
+
+  const nextToastId = useRef(1);
+  const lastProfileFetchAt = useRef(0);
+  const lastAccountKey = useRef<string | null>(null);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const showToast = useCallback(
     (kind: "info" | "success" | "warn" | "error", text: string) => {
-      setToast({ kind, text });
+      const id = nextToastId.current++;
+      setToasts((prev) => {
+        const deduped = prev.filter((t) => t.text !== text);
+        return [...deduped.slice(-2), { id, kind, text }];
+      });
+      const ms = kind === "error" ? 9000 : 5000;
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, ms);
     },
     []
   );
-
-  const dismissToast = useCallback(() => setToast(null), []);
-
-  useEffect(() => {
-    if (!toast) return;
-    const ms = toast.kind === "error" ? 9000 : 5000;
-    const t = setTimeout(() => setToast(null), ms);
-    return () => clearTimeout(t);
-  }, [toast]);
 
   const fetchProfile = useCallback(async () => {
     setProfileError(false);
     try {
       const p = await invoke<DriveProfile>("get_drive_account_profile");
       setProfile(p);
+      lastProfileFetchAt.current = Date.now();
     } catch {
       setProfileError(true);
     }
   }, []);
 
-  const refreshBootstrap = useCallback(async () => {
-    setBootstrapError(null);
-    try {
-      const data = await invoke<BootstrapPayload>("get_bootstrap");
-      setBootstrap(data);
-      if (data.config.account) {
-        fetchProfile();
-      } else {
-        setProfile(null);
-        setProfileError(false);
+  const refreshBootstrap = useCallback(
+    async (forceProfile = false) => {
+      setBootstrapError(null);
+      try {
+        const data = await invoke<BootstrapPayload>("get_bootstrap");
+        setBootstrap(data);
+        const acc = data.config.account;
+        if (acc) {
+          const accKey = `${acc.email ?? ""}|${acc.connected_at}`;
+          const accountChanged = lastAccountKey.current !== accKey;
+          const stale = Date.now() - lastProfileFetchAt.current > PROFILE_TTL_MS;
+          lastAccountKey.current = accKey;
+          if (forceProfile || accountChanged || stale) {
+            fetchProfile();
+          }
+        } else {
+          lastAccountKey.current = null;
+          lastProfileFetchAt.current = 0;
+          setProfile(null);
+          setProfileError(false);
+        }
+      } catch (e) {
+        const msg = `Error cargando GNUSync: ${String(e)}`;
+        setBootstrapError(msg);
+        showToast("error", msg);
+      } finally {
+        setLoading(false);
       }
-    } catch (e) {
-      const msg = `Error cargando GNUSync: ${String(e)}`;
-      setBootstrapError(msg);
-      showToast("error", msg);
-    } finally {
-      setLoading(false);
-    }
-  }, [fetchProfile, showToast]);
+    },
+    [fetchProfile, showToast]
+  );
+
+  const patchLocalSettings = useCallback((partial: Partial<GlobalSettings>) => {
+    setBootstrap((prev) =>
+      prev
+        ? {
+            ...prev,
+            config: {
+              ...prev.config,
+              settings: { ...prev.config.settings, ...partial },
+            },
+          }
+        : prev
+    );
+  }, []);
 
   // Aplicar tema Light / Dark / System
   const applyTheme = useCallback((mode: ThemeMode) => {
@@ -84,24 +127,15 @@ export function useGNUSync() {
   }, [bootstrap?.config.settings.theme, applyTheme]);
 
   useEffect(() => {
-    refreshBootstrap();
+    refreshBootstrap(true);
 
     const unlistenState = listen<GlobalSyncSnapshot>("gnusync:state", (ev) => {
       setBootstrap((prev) => (prev ? { ...prev, snapshot: ev.payload } : prev));
-      // Limpiar stats de pares que ya no estén en syncing
-      setLiveStats((prev) => {
-        const next = { ...prev };
-        for (const [pid, st] of Object.entries(ev.payload.pair_states)) {
-          if (st.status !== "syncing") {
-            delete next[pid];
-          }
-        }
-        return next;
-      });
+      pruneInactiveLiveStats(ev.payload.pair_states);
     });
 
     const unlistenStats = listen<{ pair_id: string; stats: SyncStats }>("gnusync:stats", (ev) => {
-      setLiveStats((prev) => ({ ...prev, [ev.payload.pair_id]: ev.payload.stats }));
+      setPairLiveStats(ev.payload.pair_id, ev.payload.stats);
     });
 
     const unlistenOAuth = listen<OAuthClientCredentials>("gnusync:oauth-json-detected", (ev) => {
@@ -127,13 +161,13 @@ export function useGNUSync() {
     profile,
     profileError,
     retryProfile: fetchProfile,
-    liveStats,
     detectedOAuthJson,
     clearDetectedOAuthJson: () => setDetectedOAuthJson(null),
-    toast,
+    toasts,
     showToast,
     dismissToast,
     loading,
     refreshBootstrap,
+    patchLocalSettings,
   };
 }

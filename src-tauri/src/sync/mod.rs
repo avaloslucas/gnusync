@@ -14,9 +14,9 @@ use crate::sync::drive_poller::{DriveChangesPoller, PollError};
 use crate::sync::engine::{format_remote_target, is_local_mock_remote, run_pair_sync, EngineRunOptions};
 use crate::sync::safety::{
     check_sanity_circuit_breaker, cleanup_empty_backup_dir, evaluate_dry_run_safety,
-    index_backup_dir_items, inspect_local_folder, purge_expired_trash_and_logs,
-    scan_local_conflict_files, verify_toctou_subset, FilterEngine, PendingSafetyApproval,
-    PreSyncSummary, SanityBlockReason,
+    evaluate_dry_run_safety_after_rclone_abort, index_backup_dir_items, inspect_local_folder,
+    inspect_local_folder_and_conflicts, purge_expired_trash_and_logs, quick_check_local_folder,
+    verify_toctou_subset, FilterEngine, PendingSafetyApproval, PreSyncSummary, SanityBlockReason,
 };
 use crate::sync::watcher::{EchoSuppressionCache, FolderWatcherManager, WatcherSignal};
 use crate::system::dbus::{SystemContextEvent, SystemContextState};
@@ -24,9 +24,8 @@ use crate::system::secrets::SecretManager;
 use chrono::{DateTime, Duration as ChronoDuration, Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock, Semaphore};
 use tracing::{error, info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -122,6 +121,7 @@ pub struct SyncCoordinator {
     pub token_coord: Arc<OAuthTokenCoordinator>,
     echo_cache: Arc<EchoSuppressionCache>,
     watcher_mgr: Arc<FolderWatcherManager>,
+    sync_semaphore: Arc<Semaphore>,
     poller_reset: Arc<Notify>,
     inner: Arc<Mutex<CoordinatorInner>>,
     ui_sink: Arc<RwLock<Arc<dyn UiEventSink>>>,
@@ -174,6 +174,7 @@ impl SyncCoordinator {
             token_coord,
             echo_cache,
             watcher_mgr,
+            sync_semaphore: Arc::new(Semaphore::new(2)),
             poller_reset: Arc::new(Notify::new()),
             inner: Arc::new(Mutex::new(CoordinatorInner {
                 global_paused: false,
@@ -208,8 +209,24 @@ impl SyncCoordinator {
 
     pub async fn refresh_watchers(&self) {
         let cfg = self.config.read().await.clone();
-        self.watcher_mgr
-            .sync_watchers(&self.paths, &cfg.pairs, &cfg.settings);
+        // Limpiar advertencias de watcher antes de lanzar/reiniciar hilos para no pisar alertas nuevas
+        {
+            let mut inner = self.inner.lock().await;
+            for p in &cfg.pairs {
+                if let Some(st) = inner.pair_states.get_mut(&p.id) {
+                    st.watcher_warning = None;
+                }
+            }
+        }
+
+        let watcher_mgr = self.watcher_mgr.clone();
+        let paths = self.paths.clone();
+        let pairs_clone = cfg.pairs.clone();
+        let settings_clone = cfg.settings.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            watcher_mgr.sync_watchers(&paths, &pairs_clone, &settings_clone);
+        })
+        .await;
 
         let mut inner = self.inner.lock().await;
         for p in &cfg.pairs {
@@ -228,7 +245,6 @@ impl SyncCoordinator {
                     watcher_warning: None,
                 });
             entry.watched_dirs = count;
-            entry.watcher_warning = None;
         }
         drop(inner);
         self.emit_snapshot().await;
@@ -320,12 +336,29 @@ impl SyncCoordinator {
                     )
                 };
 
-                if has_account && !pairs.is_empty() && !me3.is_globally_blocked().await {
+                let (is_auth_expired, any_watcher_warning) = {
+                    let inner = me3.inner.lock().await;
+                    (
+                        inner.auth_expired,
+                        inner
+                            .pair_states
+                            .values()
+                            .any(|s| s.watcher_warning.is_some()),
+                    )
+                };
+
+                if has_account
+                    && !pairs.is_empty()
+                    && !is_auth_expired
+                    && !me3.is_globally_blocked().await
+                {
+                    let mut poller_healthy = false;
                     match poller
                         .poll_affected_pairs(&me3.paths, &me3.secrets, &me3.token_coord, &pairs)
                         .await
                     {
                         Ok(affected) => {
+                            poller_healthy = true;
                             for pid in affected {
                                 info!("Cambio remoto detectado en Drive para par {pid}");
                                 me3.trigger_pair_sync(pid, false).await;
@@ -353,8 +386,17 @@ impl SyncCoordinator {
                         }
                     }
 
-                    // Fallback periódico seguro si pasaron `fallback_sync_mins`
-                    if last_fallback.elapsed() >= std::time::Duration::from_secs(fallback_mins * 60) {
+                    // Fallback inteligente: si Drive Changes API e inotify están sanos,
+                    // espaciar el chequeo de respaldo (mín. 30 min) para no despertar rclone cada 5 min en reposo.
+                    let effective_fallback_mins = if poller_healthy && !any_watcher_warning {
+                        fallback_mins.max(30)
+                    } else {
+                        fallback_mins
+                    };
+
+                    if last_fallback.elapsed()
+                        >= std::time::Duration::from_secs(effective_fallback_mins * 60)
+                    {
                         last_fallback = std::time::Instant::now();
                         for p in pairs.iter().filter(|p| p.enabled && !p.paused) {
                             me3.trigger_pair_sync(p.id.clone(), false).await;
@@ -409,8 +451,9 @@ impl SyncCoordinator {
                 on_battery,
                 percentage,
             } => {
-                let (was_low_battery_paused, now_low_battery_paused) = {
+                let (was_on_battery, was_low_battery_paused, now_low_battery_paused) = {
                     let mut inner = self.inner.lock().await;
+                    let prev_batt = inner.context.on_battery;
                     let was_low = settings.pause_on_low_battery
                         && inner.context.on_battery
                         && inner
@@ -428,7 +471,7 @@ impl SyncCoordinator {
                         && percentage
                             .map(|p| p <= settings.low_battery_threshold)
                             .unwrap_or(false);
-                    (was_low, now_low)
+                    (prev_batt, was_low, now_low)
                 };
                 if !was_low_battery_paused && now_low_battery_paused {
                     info!("Batería baja detectada: pausando procesos rclone activos");
@@ -436,6 +479,11 @@ impl SyncCoordinator {
                 } else if was_low_battery_paused && !now_low_battery_paused {
                     info!("Batería recuperada/cargador conectado: reanudando sincronización");
                     self.trigger_all_enabled().await;
+                }
+                // Evitar snapshot + rebuild del menú tray en cada cambio de 1% de batería
+                if was_on_battery == on_battery && was_low_battery_paused == now_low_battery_paused
+                {
+                    return;
                 }
             }
         }
@@ -603,6 +651,7 @@ impl SyncCoordinator {
             inner.pair_states.remove(pair_id);
         }
 
+        let _ = self.db.resolve_conflicts_for_pair(pair_id);
         let _ = std::fs::remove_dir_all(self.paths.bisync_workdir(pair_id));
         let _ = std::fs::remove_file(self.paths.filter_file_path(pair_id));
         self.refresh_watchers().await;
@@ -611,6 +660,7 @@ impl SyncCoordinator {
     /// Limpieza completa al desconectar la cuenta de Google Drive.
     pub async fn on_account_disconnected(&self) {
         self.watcher_mgr.stop_all();
+        self.token_coord.invalidate_cache();
         let running_ids: Vec<String> = {
             let mut inner = self.inner.lock().await;
             inner.pending_reruns.clear();
@@ -640,6 +690,7 @@ impl SyncCoordinator {
 
     /// Re-inicializa watchers, poller y limpia `auth_expired` tras conectar o reconectar cuenta.
     pub async fn on_account_reconnected(self: &Arc<Self>) {
+        self.token_coord.invalidate_cache();
         {
             let mut inner = self.inner.lock().await;
             inner.auth_expired = false;
@@ -654,6 +705,21 @@ impl SyncCoordinator {
         self.poller_reset.notify_one();
         self.refresh_watchers().await;
         self.trigger_all_enabled().await;
+    }
+
+    /// Re-evalúa pausa contextual tras cambios en Ajustes (`pause_on_metered`, `pause_on_low_battery`,
+    /// `low_battery_threshold`, `remote_poll_secs`).
+    pub async fn on_settings_updated(self: &Arc<Self>, poll_secs_changed: bool) {
+        if poll_secs_changed {
+            self.poller_reset.notify_one();
+        }
+        let blocked = self.is_globally_blocked().await;
+        if blocked {
+            self.cancel_all_running().await;
+        } else {
+            self.trigger_all_enabled().await;
+        }
+        self.emit_snapshot().await;
     }
 
     /// Cancela sincronizaciones actualmente en ejecución que quedaron usando filtros viejos
@@ -676,19 +742,8 @@ impl SyncCoordinator {
             return;
         }
 
-        // Esperar brevemente a que los procesos cancelados liberen running_cancels
-        for _ in 0..60 {
-            let still_running = {
-                let inner = self.inner.lock().await;
-                targets
-                    .iter()
-                    .any(|pid| inner.running_cancels.contains_key(pid))
-            };
-            if !still_running {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        // Esperar hasta 5.5s (superando los 4s de SIGTERM en `graceful_terminate_child`)
+        self.wait_for_pairs_stopped(&targets, 5500).await;
 
         for pid in targets {
             self.trigger_pair_sync(pid, false).await;
@@ -743,23 +798,38 @@ impl SyncCoordinator {
                 .collect();
             (cfg.settings.clone(), meta)
         };
-        let inner = self.inner.lock().await;
-        let context_reason = Self::compute_context_pause_reason(&inner, &settings);
-        let unresolved_conflicts = self
-            .db
-            .list_unresolved_conflicts()
-            .map(|v| v.len())
-            .unwrap_or(0);
+        let (
+            global_paused,
+            paused_until,
+            context_reason,
+            context_override_active,
+            context,
+            auth_expired,
+            pair_states,
+        ) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.global_paused,
+                inner.paused_until.map(|t| t.to_rfc3339()),
+                Self::compute_context_pause_reason(&inner, &settings),
+                inner.context_override_active,
+                inner.context.clone(),
+                inner.auth_expired,
+                inner.pair_states.clone(),
+            )
+        };
+        // Consultas SQLite fuera del mutex de `inner`
+        let unresolved_conflicts = self.db.count_unresolved_conflicts().unwrap_or(0);
         let recent_activity = self.db.list_activity(15, None, None).unwrap_or_default();
 
         GlobalSyncSnapshot {
-            global_paused: inner.global_paused,
-            paused_until: inner.paused_until.map(|t| t.to_rfc3339()),
+            global_paused,
+            paused_until,
             context_paused_reason: context_reason,
-            context_override_active: inner.context_override_active,
-            context: inner.context.clone(),
-            auth_expired: inner.auth_expired,
-            pair_states: inner.pair_states.clone(),
+            context_override_active,
+            context,
+            auth_expired,
+            pair_states,
             pair_meta,
             unresolved_conflicts,
             recent_activity,
@@ -793,11 +863,29 @@ impl SyncCoordinator {
 
     /// Previsualización humana pre-sync para `AddFolderModal` (sin modificar nada en disco ni en Drive).
     pub async fn preview_pair_sync(&self, pair: &SyncPair) -> Result<PreSyncSummary, String> {
-        let settings = self.config.read().await.settings.clone();
-        let filters = FilterEngine::compile_for_pair(&self.paths, pair, &settings.global_excludes);
-        let (_, excluded_local_count, _) =
-            inspect_local_folder(Path::new(&pair.local_path), &filters)
-                .map_err(|r| r.human_message())?;
+        let (settings, using_custom_oauth) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.settings.clone(),
+                cfg.account
+                    .as_ref()
+                    .map(|a| a.using_custom_oauth)
+                    .unwrap_or(false),
+            )
+        };
+        let filters = Arc::new(FilterEngine::compile_for_pair(
+            &self.paths,
+            pair,
+            &settings.global_excludes,
+        ));
+        let local_path_owned = std::path::PathBuf::from(&pair.local_path);
+        let filters_for_scan = filters.clone();
+        let (_, excluded_local_count, _) = tokio::task::spawn_blocking(move || {
+            inspect_local_folder(&local_path_owned, &filters_for_scan)
+        })
+        .await
+        .map_err(|e| format!("Error escaneando carpeta local: {e}"))?
+        .map_err(|r| r.human_message())?;
 
         let gdocs_skipped = if is_local_mock_remote(pair) {
             0
@@ -811,10 +899,12 @@ impl SyncCoordinator {
         let opts = EngineRunOptions {
             dry_run: true,
             force_resync: pair.mode == SyncMode::Bidirectional && !pair.initialized,
+            using_custom_oauth,
+            precompiled_filters: Some(filters),
             ..Default::default()
         };
 
-        let outcome = run_pair_sync(
+        let outcome_res = run_pair_sync(
             &self.paths,
             &self.secrets,
             pair,
@@ -823,8 +913,13 @@ impl SyncCoordinator {
             rx,
             |_| {},
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+
+        // Limpiar siempre archivos temporales de simulación (.filters y bisync/<uuid>)
+        let _ = std::fs::remove_file(self.paths.filter_file_path(&pair.id));
+        let _ = std::fs::remove_dir_all(self.paths.bisync_workdir(&pair.id));
+
+        let outcome = outcome_res.map_err(|e| e.to_string())?;
 
         let mut creates = 0;
         let mut updates = 0;
@@ -855,15 +950,19 @@ impl SyncCoordinator {
     /// Encola o ejecuta la sincronización de una carpeta de forma deduplicada y atómica
     /// (reserva el slot en `running_cancels` bajo el mutex ANTES de hacer `tokio::spawn`).
     pub async fn trigger_pair_sync(self: &Arc<Self>, pair_id: String, force_resync: bool) {
-        let (pair_opt, settings) = {
+        let (pair_opt, settings, has_account) = {
             let cfg = self.config.read().await;
             (
                 cfg.pairs.iter().find(|p| p.id == pair_id).cloned(),
                 cfg.settings.clone(),
+                cfg.account.is_some(),
             )
         };
         let Some(pair) = pair_opt else { return };
         if !pair.enabled || pair.paused {
+            return;
+        }
+        if !has_account && !is_local_mock_remote(&pair) {
             return;
         }
 
@@ -959,7 +1058,7 @@ impl SyncCoordinator {
 
     /// Ejecuta "Aprobar esta vez" desde `SafetyApprovalModal` con verificación estricta anti-TOCTOU.
     pub async fn approve_safety_deletes(self: &Arc<Self>, pair_id: &str) -> Result<(), String> {
-        let (pending, pair, settings) = {
+        let (pending, pair, settings, using_custom_oauth) = {
             let inner = self.inner.lock().await;
             if inner.running_cancels.contains_key(pair_id) {
                 return Err("Esta carpeta ya tiene una sincronización en curso.".into());
@@ -979,7 +1078,12 @@ impl SyncCoordinator {
                 .find(|p| p.id == pair_id)
                 .cloned()
                 .ok_or_else(|| "Carpeta no encontrada".to_string())?;
-            (pending, pair, cfg.settings.clone())
+            let custom = cfg
+                .account
+                .as_ref()
+                .map(|a| a.using_custom_oauth)
+                .unwrap_or(false);
+            (pending, pair, cfg.settings.clone(), custom)
         };
 
         // Cierre anti-TOCTOU: repetimos dry-run rápido y comprobamos que NO aparecieron borrados nuevos
@@ -992,6 +1096,7 @@ impl SyncCoordinator {
             &EngineRunOptions {
                 dry_run: true,
                 force_bypass_max_delete: true,
+                using_custom_oauth,
                 ..Default::default()
             },
             rx,
@@ -1068,9 +1173,13 @@ impl SyncCoordinator {
             };
             let filters =
                 FilterEngine::compile_for_pair(&self.paths, &pair, &settings.global_excludes);
-            let (local_count, _, current_dev) =
-                inspect_local_folder(Path::new(&pair.local_path), &filters)
-                    .map_err(|r| r.human_message())?;
+            let local_path_owned = std::path::PathBuf::from(&pair.local_path);
+            let (local_count, _, current_dev) = tokio::task::spawn_blocking(move || {
+                inspect_local_folder(&local_path_owned, &filters)
+            })
+            .await
+            .map_err(|e| format!("Error inspeccionando carpeta: {e}"))?
+            .map_err(|r| r.human_message())?;
             if pair.last_known_file_count > 5 && local_count == 0 {
                 return Err("La carpeta local sigue vacía (0 archivos). No se actualizará el disco por seguridad.".into());
             }
@@ -1192,6 +1301,38 @@ impl SyncCoordinator {
             }
         };
 
+        // Limitar concurrencia global de procesos rclone (máx. 2 en paralelo) respetando cancelación
+        let mut wait_cancel = cancel_rx.clone();
+        let _sync_permit = tokio::select! {
+            permit = self.sync_semaphore.acquire() => {
+                match permit {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let mut inner = self.inner.lock().await;
+                        inner.running_cancels.remove(&pair_id);
+                        return None;
+                    }
+                }
+            }
+            _ = wait_cancel.changed() => {
+                if *wait_cancel.borrow() {
+                    let mut inner = self.inner.lock().await;
+                    inner.running_cancels.remove(&pair_id);
+                    if let Some(st) = inner.pair_states.get_mut(&pair_id) {
+                        st.status = PairRuntimeStatus::Paused;
+                        st.stats = None;
+                    }
+                    drop(inner);
+                    self.emit_snapshot().await;
+                    return None;
+                }
+                match self.sync_semaphore.acquire().await {
+                    Ok(p) => p,
+                    Err(_) => return None,
+                }
+            }
+        };
+
         let delete_burst = {
             let mut inner = self.inner.lock().await;
             let burst = inner.local_delete_bursts.remove(&pair_id).unwrap_or(0);
@@ -1215,17 +1356,30 @@ impl SyncCoordinator {
         };
         self.emit_snapshot().await;
 
-        let filters = FilterEngine::compile_for_pair(&self.paths, &pair, &settings.global_excludes);
+        let using_custom_oauth = {
+            let cfg = self.config.read().await;
+            cfg.account
+                .as_ref()
+                .map(|a| a.using_custom_oauth)
+                .unwrap_or(false)
+        };
 
-        // Capa 2: Disyuntor pre-sync en spawn_blocking para no bloquear hilos async de Tokio
+        let filters = Arc::new(FilterEngine::compile_for_pair(
+            &self.paths,
+            &pair,
+            &settings.global_excludes,
+        ));
+
+        // Capa 2: Disyuntor pre-sync ultrarrápido (<1 ms, corta al primer archivo local) en spawn_blocking
         let local_path_pre = std::path::PathBuf::from(&pair.local_path);
-        let filters_pre =
-            FilterEngine::compile_for_pair(&self.paths, &pair, &settings.global_excludes);
-        let local_check =
-            tokio::task::spawn_blocking(move || inspect_local_folder(&local_path_pre, &filters_pre))
-                .await
-                .unwrap_or_else(|_| Err(SanityBlockReason::LocalMissing(pair.local_path.clone())));
-        let (local_count, excluded_count, dev_id) = match local_check {
+        let filters_pre = filters.clone();
+        let require_non_empty = pair.last_known_file_count > 5;
+        let local_check = tokio::task::spawn_blocking(move || {
+            quick_check_local_folder(&local_path_pre, &filters_pre, require_non_empty)
+        })
+        .await
+        .unwrap_or_else(|_| Err(SanityBlockReason::LocalMissing(pair.local_path.clone())));
+        let (local_has_files_count, dev_id) = match local_check {
             Ok(v) => v,
             Err(reason) => {
                 let is_mount = matches!(reason, SanityBlockReason::MountChanged { .. });
@@ -1253,7 +1407,7 @@ impl SyncCoordinator {
             };
 
             if let Err(reason) =
-                check_sanity_circuit_breaker(&pair, local_count, dev_id, remote_count)
+                check_sanity_circuit_breaker(&pair, local_has_files_count, dev_id, remote_count)
             {
                 let is_mount = matches!(reason, SanityBlockReason::MountChanged { .. });
                 let msg = reason.human_message();
@@ -1279,6 +1433,8 @@ impl SyncCoordinator {
                 &EngineRunOptions {
                     dry_run: true,
                     force_resync,
+                    using_custom_oauth,
+                    precompiled_filters: Some(filters.clone()),
                     ..Default::default()
                 },
                 cancel_rx.clone(),
@@ -1290,7 +1446,7 @@ impl SyncCoordinator {
                     if let Some(pending) = evaluate_dry_run_safety(
                         &pair,
                         &dry.dry_run_changes,
-                        pair.last_known_file_count.max(local_count),
+                        pair.last_known_file_count,
                         &settings,
                     ) {
                         let msg = pending.reason.clone();
@@ -1299,7 +1455,46 @@ impl SyncCoordinator {
                         return None;
                     }
                 }
+                Err(RcloneError::AuthExpired) => {
+                    let structured =
+                        classify_rclone_error(&RcloneError::AuthExpired, using_custom_oauth);
+                    {
+                        let mut inner = self.inner.lock().await;
+                        inner.running_cancels.remove(&pair_id);
+                        inner.auth_expired = true;
+                        if let Some(st) = inner.pair_states.get_mut(&pair_id) {
+                            st.status = PairRuntimeStatus::Error;
+                            st.status_message = Some(structured.message.clone());
+                            st.last_error = Some(structured);
+                            st.stats = None;
+                        }
+                    }
+                    self.emit_snapshot().await;
+                    return None;
+                }
                 Err(err) => {
+                    let raw_msg = err.to_string();
+                    let structured = classify_rclone_error(&err, using_custom_oauth);
+                    if raw_msg.contains("pausada o cancelada")
+                        || structured.code == ErrorCode::NetworkOffline
+                    {
+                        let mut inner = self.inner.lock().await;
+                        inner.running_cancels.remove(&pair_id);
+                        if let Some(st) = inner.pair_states.get_mut(&pair_id) {
+                            if raw_msg.contains("pausada o cancelada") {
+                                st.status = PairRuntimeStatus::Paused;
+                                st.last_error = None;
+                            } else {
+                                st.status = PairRuntimeStatus::Offline;
+                                st.status_message = Some(structured.title.clone());
+                                st.last_error = Some(structured);
+                            }
+                            st.stats = None;
+                        }
+                        drop(inner);
+                        self.emit_snapshot().await;
+                        return None;
+                    }
                     let msg = format!(
                         "Se detectó una ráfaga de {delete_burst} borrados locales y la simulación previa falló ({err}). Sincronización detenida por seguridad."
                     );
@@ -1311,20 +1506,15 @@ impl SyncCoordinator {
             }
         }
 
-        let using_custom_oauth = {
-            let cfg = self.config.read().await;
-            cfg.account
-                .as_ref()
-                .map(|a| a.using_custom_oauth)
-                .unwrap_or(false)
-        };
-
+        let backup_dir_slot = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
         let opts = EngineRunOptions {
             dry_run: false,
             force_resync,
             force_bypass_max_delete,
             safe_merge_only,
             using_custom_oauth,
+            precompiled_filters: Some(filters.clone()),
+            backup_dir_out: Some(backup_dir_slot.clone()),
         };
 
         let ui_sink = self.ui_sink.read().await.clone();
@@ -1369,6 +1559,8 @@ impl SyncCoordinator {
         let local_root_ev = std::path::PathBuf::from(&pair.local_path);
         let track_live_echo = matches!(pair.mode, SyncMode::Bidirectional | SyncMode::DownloadMirror);
         let is_download_mirror = pair.mode == SyncMode::DownloadMirror;
+        let activity_buf = Arc::new(std::sync::Mutex::new(Vec::<ActivityEntry>::new()));
+        let activity_buf_ev = activity_buf.clone();
 
         let result = run_pair_sync(
             &self.paths,
@@ -1387,8 +1579,12 @@ impl SyncCoordinator {
                     size,
                     message,
                 } => {
-                    // Registrar en tiempo real en `echo_cache` mientras rclone escribe en disco
-                    if track_live_echo && !object.is_empty() {
+                    // Registrar en tiempo real en `echo_cache` SOLO para operaciones que tocan disco local
+                    // (nunca `Uploaded`, donde rclone solo leyó el archivo).
+                    if track_live_echo
+                        && !object.is_empty()
+                        && !matches!(kind, FileOpKind::Uploaded | FileOpKind::Skipped)
+                    {
                         echo_cache_ev.record_rclone_touches(&[local_root_ev.join(&object)]);
                     }
                     let action_str = match kind {
@@ -1406,45 +1602,103 @@ impl SyncCoordinator {
                         FileOpKind::Conflict => "conflict",
                         FileOpKind::Skipped => "info",
                     };
-                    let _ = db_ref.record_activity(
-                        &pair_id_ev,
-                        &pair_name_ev,
-                        action_str,
-                        &object,
-                        size,
-                        "ok",
-                        Some(&message),
-                    );
+                    let entry = ActivityEntry {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        pair_id: pair_id_ev.clone(),
+                        pair_name: pair_name_ev.clone(),
+                        action: action_str.to_string(),
+                        file_path: object,
+                        size_bytes: size,
+                        status: "ok".to_string(),
+                        message: Some(message),
+                        created_at: Utc::now().to_rfc3339(),
+                    };
+                    if let Ok(mut buf) = activity_buf_ev.lock() {
+                        buf.push(entry);
+                        if buf.len() >= 50 {
+                            let to_flush = std::mem::take(&mut *buf);
+                            drop(buf);
+                            let _ = db_ref.record_activities_batch(&to_flush);
+                        }
+                    }
                 }
                 _ => {}
             },
         )
         .await;
 
+        // Volcar eventos de actividad restantes en una única transacción SQLite
+        let remaining_activity = activity_buf
+            .lock()
+            .map(|mut b| std::mem::take(&mut *b))
+            .unwrap_or_default();
+        if !remaining_activity.is_empty() {
+            let db_flush = self.db.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = db_flush.record_activities_batch(&remaining_activity);
+            })
+            .await;
+        }
+
+        // Indexar o limpiar `backup_dir` INCLUSO si `rclone` terminó en error o cancelación
+        let created_backup_dir = backup_dir_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(bdir) = created_backup_dir {
+            let db_bdir = self.db.clone();
+            let pair_bdir = pair.clone();
+            let backed = tokio::task::spawn_blocking(move || {
+                let n = index_backup_dir_items(&db_bdir, &pair_bdir, &bdir);
+                if n == 0 {
+                    cleanup_empty_backup_dir(&bdir);
+                }
+                n
+            })
+            .await
+            .unwrap_or(0);
+            if backed > 0 {
+                info!(
+                    "{backed} archivos desplazados resguardados en Papelera de Recuperación para {}",
+                    pair.name
+                );
+            }
+        }
+
         match result {
             Ok(outcome) => {
-                // Registrar archivos tocados por rclone en el caché de eco por ruta
-                if !outcome.touched_local_paths.is_empty() {
-                    self.echo_cache
-                        .record_rclone_touches(&outcome.touched_local_paths);
-                }
+                // Recorrido post-sync unificado (conteo + conflictos en 1 sola pasada en spawn_blocking)
+                let need_full_scan = outcome.files_transferred > 0
+                    || outcome.used_resync
+                    || outcome.conflicts_detected > 0
+                    || pair.last_known_file_count == 0;
+                let scan_conflicts = pair.mode == SyncMode::Bidirectional;
 
-                // Indexar cualquier archivo movido a la Papelera de Recuperación local (--backup-dir1)
-                // y limpiar el directorio timestamped si quedó vacío.
-                if let Some(bdir) = &outcome.backup_dir_used {
-                    let backed = index_backup_dir_items(&self.db, &pair, bdir);
-                    if backed > 0 {
-                        info!(
-                            "{backed} archivos desplazados resguardados en Papelera de Recuperación para {}",
-                            pair.name
-                        );
-                    } else {
-                        cleanup_empty_backup_dir(bdir);
-                    }
-                }
+                let (post_count, post_excluded, post_dev, conflicts) = if need_full_scan {
+                    let local_path_post = std::path::PathBuf::from(&pair.local_path);
+                    let filters_post = filters.clone();
+                    tokio::task::spawn_blocking(move || {
+                        inspect_local_folder_and_conflicts(
+                            &local_path_post,
+                            &filters_post,
+                            scan_conflicts,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or((
+                        pair.last_known_file_count.max(local_has_files_count),
+                        pair.skipped_excluded_count,
+                        dev_id,
+                        Vec::new(),
+                    ))
+                } else {
+                    (
+                        pair.last_known_file_count,
+                        pair.skipped_excluded_count,
+                        dev_id,
+                        Vec::new(),
+                    )
+                };
 
-                // Escanear conflictos nuevos generados por bisync
-                let conflicts = scan_local_conflict_files(&pair, &filters);
                 let mut new_conflicts = 0usize;
                 for (orig_rel, conf_rel, orig_abs, conf_abs) in conflicts {
                     if let Ok((_, inserted)) = self.db.record_conflict(
@@ -1470,18 +1724,6 @@ impl SyncCoordinator {
                     )
                     .await;
                 }
-
-                // Actualizar conteo post-sync en spawn_blocking y cachear conteo de Google Docs (cada 30 min)
-                let local_path_post = std::path::PathBuf::from(&pair.local_path);
-                let filters_post =
-                    FilterEngine::compile_for_pair(&self.paths, &pair, &settings.global_excludes);
-                let (post_count, post_excluded, post_dev) = tokio::task::spawn_blocking(move || {
-                    inspect_local_folder(&local_path_post, &filters_post)
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or((local_count, excluded_count, dev_id));
 
                 let should_refresh_gdocs = if is_local_mock_remote(&pair) {
                     false
@@ -1570,6 +1812,8 @@ impl SyncCoordinator {
                     &EngineRunOptions {
                         dry_run: true,
                         force_bypass_max_delete: true,
+                        using_custom_oauth,
+                        precompiled_filters: Some(filters.clone()),
                         ..Default::default()
                     },
                     cancel_rx,
@@ -1578,10 +1822,10 @@ impl SyncCoordinator {
                 .await;
 
                 let pending = match dry_res {
-                    Ok(dry) => evaluate_dry_run_safety(
+                    Ok(dry) => evaluate_dry_run_safety_after_rclone_abort(
                         &pair,
                         &dry.dry_run_changes,
-                        pair.last_known_file_count.max(local_count),
+                        pair.last_known_file_count,
                         &settings,
                     ),
                     Err(_) => None,
@@ -1725,7 +1969,21 @@ impl SyncCoordinator {
 
     pub async fn shutdown(&self) {
         self.watcher_mgr.stop_all();
-        self.cancel_all_running().await;
+        let running_ids: Vec<String> = {
+            let inner = self.inner.lock().await;
+            inner
+                .running_cancels
+                .iter()
+                .map(|(pid, tx)| {
+                    let _ = tx.send(true);
+                    pid.clone()
+                })
+                .collect()
+        };
+        if !running_ids.is_empty() {
+            // Esperar hasta 5s para que `rclone bisync` reciba SIGTERM y limpie sus `.lck`
+            self.wait_for_pairs_stopped(&running_ids, 5000).await;
+        }
     }
 }
 
@@ -1831,5 +2089,47 @@ mod tests {
         let st2 = snap2.pair_states.get(&pair_id).unwrap();
         assert!(st2.pending_approval.is_none());
         assert_ne!(st2.status, PairRuntimeStatus::AwaitingApproval);
+    }
+
+    #[tokio::test]
+    async fn remove_pair_runtime_resolves_orphaned_conflicts_and_skips_sync_without_account() {
+        let tmp_dirs = TempDir::new().unwrap();
+        let local_dir = tmp_dirs.path().join("local");
+        fs::create_dir_all(&local_dir).unwrap();
+
+        let pair = SyncPair::new(
+            "DriveReal".into(),
+            local_dir.to_string_lossy().to_string(),
+            "Documentos".into(), // remoto real (no local://), sin cuenta configurada
+            SyncMode::Bidirectional,
+            false,
+            vec![],
+        );
+        let pair_id = pair.id.clone();
+        let (_tmp, coord) = test_coordinator(pair.clone());
+
+        // Sin cuenta conectada, trigger_pair_sync no debe reservar slot ni spawnear rclone
+        coord.trigger_pair_sync(pair_id.clone(), false).await;
+        {
+            let inner = coord.inner.lock().await;
+            assert!(inner.running_cancels.is_empty());
+        }
+
+        // Registrar conflicto huérfano y desvincular carpeta -> debe limpiar conflictos en SQLite
+        coord
+            .db
+            .record_conflict(
+                &pair_id,
+                &pair.name,
+                "nota.md",
+                "nota.conflict-2026-12-25.md",
+                "/tmp/nota.md",
+                "/tmp/nota.conflict-2026-12-25.md",
+            )
+            .unwrap();
+        assert_eq!(coord.db.count_unresolved_conflicts().unwrap(), 1);
+
+        coord.remove_pair_runtime(&pair_id).await;
+        assert_eq!(coord.db.count_unresolved_conflicts().unwrap(), 0);
     }
 }

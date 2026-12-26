@@ -24,23 +24,17 @@ export function EditFolderModal({
   onSaved,
   showToast,
 }: EditFolderModalProps) {
+  const [name, setName] = useState<string>(pair.name);
   const [mode, setMode] = useState<SyncMode>(pair.mode);
   const [protectDeletes, setProtectDeletes] = useState<boolean>(pair.protect_deletes);
   const [excludesText, setExcludesText] = useState<string>(pair.excludes.join("\n"));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, saving]);
-
   const handleSave = async () => {
     setSaving(true);
     setError(null);
+    const trimmedName = name.trim() || pair.name;
     try {
       const excludes = excludesText
         .split("\n")
@@ -48,11 +42,12 @@ export function EditFolderModal({
         .filter(Boolean);
       await invoke("update_sync_pair", {
         pairId: pair.id,
+        name: trimmedName,
         mode,
         protectDeletes,
         excludes,
       });
-      showToast("success", `Opciones de '${pair.name}' actualizadas y aplicadas.`);
+      showToast("success", `Opciones de '${trimmedName}' actualizadas y aplicadas.`);
       onSaved();
       onClose();
     } catch (e) {
@@ -61,6 +56,18 @@ export function EditFolderModal({
       setSaving(false);
     }
   };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !saving) onClose();
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && !saving) {
+        e.preventDefault();
+        handleSave();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   return (
     <div
@@ -81,12 +88,23 @@ export function EditFolderModal({
           </div>
           <button
             type="button"
+            disabled={saving}
             onClick={onClose}
             aria-label="Cerrar"
-            className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0"
+            className="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium mb-1">Nombre visible</label>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder={pair.name}
+            className="icloud-input text-xs"
+          />
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

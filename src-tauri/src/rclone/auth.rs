@@ -54,29 +54,60 @@ pub struct StoredToken {
 }
 
 /// Coordina acceso exclusivo y serializado a `rclone.conf` (Mutex async + flock SO)
-/// para prevenir race conditions de refresco OAuth entre múltiples procesos rclone y drive_poller.
+/// y cachea el `StoredToken` vigente en memoria para evitar lanzar `rclone config dump`
+/// (61 MB) cada 20 s en reposo.
 pub struct OAuthTokenCoordinator {
     refresh_mutex: Mutex<()>,
+    cached_token: std::sync::Mutex<Option<StoredToken>>,
 }
 
 impl OAuthTokenCoordinator {
     pub fn new() -> Self {
         Self {
             refresh_mutex: Mutex::new(()),
+            cached_token: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Invalida la caché en memoria (al desconectar, reconectar o reescribir `rclone.conf`).
+    pub fn invalidate_cache(&self) {
+        if let Ok(mut guard) = self.cached_token.lock() {
+            *guard = None;
         }
     }
 
     /// Devuelve un `access_token` vigente para Google Drive API.
-    /// Si el token caduca en < 10 min (o `force_refresh = true`), serializa el refresh
-    /// mediante `rclone about` bajo `Mutex + flock` (en `spawn_blocking`) para evitar
-    /// corrupción de `rclone.conf` entre múltiples procesos rclone paralelos.
+    /// Si el token cacheado en memoria no vence en los próximos 10 min y `!force_refresh`,
+    /// responde al instante (~1 µs) sin adquirir `flock` ni spawnear `rclone`.
     pub async fn get_valid_access_token(
         &self,
         paths: &AppPaths,
         secrets: &SecretManager,
         force_refresh: bool,
     ) -> Result<String, RcloneError> {
+        if !force_refresh {
+            if let Ok(guard) = self.cached_token.lock() {
+                if let Some(ref tok) = *guard {
+                    if !is_token_expiring_soon(tok, 10) {
+                        return Ok(tok.access_token.clone());
+                    }
+                }
+            }
+        }
+
         let _guard = self.refresh_mutex.lock().await;
+
+        // Re-chequear bajo mutex por si otra tarea ya refrescó el token mientras esperábamos
+        if !force_refresh {
+            if let Ok(guard) = self.cached_token.lock() {
+                if let Some(ref tok) = *guard {
+                    if !is_token_expiring_soon(tok, 10) {
+                        return Ok(tok.access_token.clone());
+                    }
+                }
+            }
+        }
+
         let lock_path = paths.rclone_lock_path();
         let _flock = tokio::task::spawn_blocking(move || acquire_rclone_conf_flock(&lock_path))
             .await
@@ -85,6 +116,9 @@ impl OAuthTokenCoordinator {
         if !force_refresh {
             if let Ok(tok) = read_stored_token(paths, secrets).await {
                 if !is_token_expiring_soon(&tok, 10) {
+                    if let Ok(mut guard) = self.cached_token.lock() {
+                        *guard = Some(tok.clone());
+                    }
                     return Ok(tok.access_token);
                 }
             }
@@ -99,6 +133,9 @@ impl OAuthTokenCoordinator {
         let _ = crate::rclone::run_rclone_capture(paths, secrets, &args).await?;
 
         let refreshed = read_stored_token(paths, secrets).await?;
+        if let Ok(mut guard) = self.cached_token.lock() {
+            *guard = Some(refreshed.clone());
+        }
         Ok(refreshed.access_token)
     }
 }
@@ -145,6 +182,38 @@ pub async fn read_stored_token(
     let parsed: StoredToken =
         serde_json::from_str(token_str).map_err(|e| RcloneError::Parse(e.to_string()))?;
     Ok(parsed)
+}
+
+/// Lee `(client_id, client_secret)` almacenados en `rclone.conf` (si el usuario usa API Propia)
+/// para permitir reconectar en 1 clic tras expiración de sesión sin reingresar el JSON.
+pub async fn read_stored_oauth_client(
+    paths: &AppPaths,
+    secrets: &SecretManager,
+) -> Result<Option<(String, String)>, RcloneError> {
+    if !paths.rclone_conf_path().is_file() {
+        return Ok(None);
+    }
+    let args = vec!["config".to_string(), "dump".to_string()];
+    let raw = crate::rclone::run_rclone_capture(paths, secrets, &args).await?;
+    let dumped: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| RcloneError::Parse(e.to_string()))?;
+    let Some(remote) = dumped.get(REMOTE_NAME) else {
+        return Ok(None);
+    };
+    let cid = remote
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let csec = remote
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (cid, csec) {
+        (Some(id), Some(sec)) => Ok(Some((id.to_string(), sec.to_string()))),
+        _ => Ok(None),
+    }
 }
 
 /// Parsea un archivo `client_secret_*.json` descargado desde Google Cloud Console.
@@ -396,6 +465,9 @@ async fn persist_drive_fields_secure(
         ini.push_str(&format!("token = {}\n", tok.trim()));
     }
 
+    // Reintentar cargar clave del llavero si estaba bloqueado al arranque antes de persistir
+    let _ = secrets.try_reload_from_keyring();
+
     // Escribimos en un archivo temporal con permisos 0600 en el mismo directorio, lo ciframos
     // antes del rename atómico para que `~/.config/gnusync/rclone.conf` nunca quede plano.
     let conf_path = paths.rclone_conf_path();
@@ -413,14 +485,14 @@ async fn persist_drive_fields_secure(
             "printenv GNUSYNC_NEW_PASS",
         ]);
         cmd.env("RCLONE_CONFIG", &tmp_path);
-        cmd.env("GNUSYNC_NEW_PASS", pass);
+        cmd.env("GNUSYNC_NEW_PASS", &pass);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         let out = cmd.output().await?;
         if !out.status.success() {
             let _ = secure_delete_file(&tmp_path);
-            let msg = sanitize_secrets(&String::from_utf8_lossy(&out.stderr), &[pass]);
+            let msg = sanitize_secrets(&String::from_utf8_lossy(&out.stderr), &[pass.as_str()]);
             return Err(RcloneError::CommandFailed {
                 code: out.status.code(),
                 message: format!("Error al cifrar configuración temporal: {msg}"),
@@ -451,7 +523,8 @@ pub async fn run_browser_oauth_flow(
         return run_native_loopback_oauth(paths, secrets, cid, csec).await;
     }
 
-    // Fallback con clave pública compartida de rclone (usa puerto fijo 53682)
+    // Fallback con clave pública compartida de rclone (usa puerto fijo 53682).
+    // Operamos sobre un archivo temporal para NO destruir la sesión existente si el usuario cancela.
     if TcpListener::bind("127.0.0.1:53682").await.is_err() {
         return Err(RcloneError::CommandFailed {
             code: None,
@@ -459,14 +532,46 @@ pub async fn run_browser_oauth_flow(
         });
     }
 
-    write_gdrive_remote(paths, secrets, None, None, None).await?;
+    let _ = secrets.try_reload_from_keyring();
+    let tmp_conf = paths
+        .config_dir
+        .join(format!(".rclone.oauth.{}.tmp", uuid::Uuid::new_v4()));
+    atomic_write(&tmp_conf, b"[gdrive]\ntype = drive\nscope = drive\n", Some(0o600))?;
 
     let bin = resolve_rclone_binary()?;
-    let mut cmd = Command::new(bin);
+    let pass_opt = secrets.config_passphrase();
+    if let Some(ref pass) = pass_opt {
+        let mut enc_cmd = Command::new(&bin);
+        enc_cmd
+            .args([
+                "config",
+                "encryption",
+                "set",
+                "--password-command",
+                "printenv GNUSYNC_NEW_PASS",
+            ])
+            .env("RCLONE_CONFIG", &tmp_conf)
+            .env("GNUSYNC_NEW_PASS", pass)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let enc_out = enc_cmd.output().await?;
+        if !enc_out.status.success() {
+            let _ = secure_delete_file(&tmp_conf);
+            let msg = sanitize_secrets(&String::from_utf8_lossy(&enc_out.stderr), &[pass.as_str()]);
+            return Err(RcloneError::CommandFailed {
+                code: enc_out.status.code(),
+                message: format!("Error preparando configuración cifrada: {msg}"),
+            });
+        }
+    }
+
+    let mut cmd = Command::new(&bin);
     cmd.args(["config", "reconnect", &format!("{REMOTE_NAME}:")]);
-    cmd.env("RCLONE_CONFIG", paths.rclone_conf_path());
+    cmd.env("RCLONE_CONFIG", &tmp_conf);
     cmd.env("RCLONE_ASK_PASSWORD", "false");
-    if let Some(pass) = secrets.config_passphrase() {
+    cmd.env_remove("LD_LIBRARY_PATH");
+    if let Some(ref pass) = pass_opt {
         cmd.env("RCLONE_CONFIG_PASS", pass);
     }
     cmd.stdin(Stdio::piped());
@@ -490,15 +595,39 @@ pub async fn run_browser_oauth_flow(
         let _ = stdin.shutdown().await;
     }
 
-    let output = child.wait_with_output().await?;
+    let wait_res = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        child.wait_with_output(),
+    )
+    .await;
+
+    let output = match wait_res {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = secure_delete_file(&tmp_conf);
+            return Err(RcloneError::CommandFailed {
+                code: None,
+                message: "Tiempo agotado esperando la autorización en el navegador (3 minutos). Intentá nuevamente.".into(),
+            });
+        }
+    };
+
     if !output.status.success() {
-        let to_redact: Vec<&str> = secrets.config_passphrase().into_iter().collect();
+        let _ = secure_delete_file(&tmp_conf);
+        let to_redact: Vec<&str> = pass_opt.as_deref().into_iter().collect();
         let msg = sanitize_secrets(&String::from_utf8_lossy(&output.stderr), &to_redact);
         return Err(RcloneError::CommandFailed {
             code: output.status.code(),
             message: format!("Falló la autorización con Google Drive: {msg}"),
         });
     }
+
+    let lock_path = paths.rclone_lock_path();
+    let _flock = tokio::task::spawn_blocking(move || acquire_rclone_conf_flock(&lock_path))
+        .await
+        .map_err(|e| RcloneError::Parse(format!("Error adquiriendo lock de rclone.conf: {e}")))??;
+    let _ = fs::set_permissions(&tmp_conf, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp_conf, paths.rclone_conf_path())?;
 
     let _ = read_stored_token(paths, secrets).await?;
     info!("Autorización OAuth (clave compartida) completada correctamente");
@@ -552,11 +681,16 @@ async fn run_native_loopback_oauth(
             let (mut stream, _) = listener.accept().await?;
             let mut buf = vec![0u8; 8192];
             let n = stream.read(&mut buf).await?;
+            // Ignorar pre-conexiones TCP especulativas vacías (habituales en Chromium/Chrome)
+            if n == 0 {
+                continue;
+            }
             let req_text = String::from_utf8_lossy(&buf[..n]);
             let first_line = req_text.lines().next().unwrap_or("");
             let req_target = first_line.split_whitespace().nth(1).unwrap_or("/");
 
-            if req_target.starts_with("/favicon") {
+            let req_path = req_target.split('?').next().unwrap_or("/");
+            if req_path != "/" {
                 let _ = stream
                     .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     .await;
@@ -576,7 +710,8 @@ async fn run_native_loopback_oauth(
                     return Ok::<String, RcloneError>(code);
                 }
                 Err(err_msg) => {
-                    let html = format!("<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\"><title>Error OAuth</title></head><body style=\"font-family:sans-serif;padding:40px;text-align:center\"><h2>Error de autorización</h2><p>{err_msg}</p></body></html>");
+                    let safe_err = escape_html(&err_msg);
+                    let html = format!("<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\"><title>Error OAuth</title></head><body style=\"font-family:sans-serif;padding:40px;text-align:center\"><h2>Error de autorización</h2><p>{safe_err}</p></body></html>");
                     let resp = format!(
                         "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         html.len(),
@@ -673,6 +808,15 @@ async fn run_native_loopback_oauth(
 
     info!("Autorización OAuth nativa (puerto {port}) completada y guardada cifrada");
     Ok(())
+}
+
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn url_encode(input: &str) -> String {
