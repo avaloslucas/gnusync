@@ -415,6 +415,10 @@ export const en: Record<TranslationKey, string> = {
   "backup.badge_with_time": "Backup · {time}",
   "backup.badge_scheduled": "Backup active",
   "backup.run_now_tip": "Run Drive backup now",
+  "backup.configure_link": "Configure backup",
+  "backup.configure_tip": "Configure scheduled backup in Google Drive",
+  "backup.edit_tip": "Edit backup settings",
+  "backup.card_summary": "Backup to Drive:/{path} · {freq}",
 
   // ExcludedItemsModal
   "excluded.aria": "Items skipped by rules in {name}",

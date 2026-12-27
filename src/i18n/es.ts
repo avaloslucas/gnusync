@@ -413,6 +413,10 @@ export const es = {
   "backup.badge_with_time": "Backup · {time}",
   "backup.badge_scheduled": "Backup activo",
   "backup.run_now_tip": "Hacer copia de seguridad en Drive ahora",
+  "backup.configure_link": "Configurar copia de seguridad",
+  "backup.configure_tip": "Configurar copia de seguridad programada en Google Drive",
+  "backup.edit_tip": "Editar configuración de copia de seguridad",
+  "backup.card_summary": "Copia en Drive:/{path} · {freq}",
 
   // ExcludedItemsModal
   "excluded.aria": "Elementos omitidos por reglas en {name}",

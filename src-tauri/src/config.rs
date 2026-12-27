@@ -556,4 +556,31 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
     }
+
+    #[test]
+    fn legacy_config_without_backup_field_loads_cleanly() {
+        let legacy_json = r#"{
+            "account": null,
+            "pairs": [{
+                "id": "legacy-1",
+                "name": "lucas",
+                "local_path": "/home/lucas",
+                "remote_path": "thinkpad_home_lucas",
+                "mode": "bidirectional",
+                "enabled": true,
+                "paused": false,
+                "protect_deletes": false,
+                "excludes": [],
+                "last_sync_at": null,
+                "last_known_file_count": 42,
+                "last_known_dev_id": null,
+                "filters_hash": null,
+                "initialized": true
+            }]
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.pairs.len(), 1);
+        assert_eq!(cfg.pairs[0].name, "lucas");
+        assert!(cfg.pairs[0].backup.is_none());
+    }
 }

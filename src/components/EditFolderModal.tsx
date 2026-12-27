@@ -20,6 +20,7 @@ import { BackupConfigSection, defaultBackupConfig } from "./BackupConfigSection"
 
 interface EditFolderModalProps {
   pair: SyncPair;
+  focusBackup?: boolean;
   driveQuotaTotal?: number | null;
   onClose: () => void;
   onSaved: () => void;
@@ -28,6 +29,7 @@ interface EditFolderModalProps {
 
 export function EditFolderModal({
   pair,
+  focusBackup = false,
   driveQuotaTotal,
   onClose,
   onSaved,
@@ -39,11 +41,21 @@ export function EditFolderModal({
   const [mode, setMode] = useState<SyncMode>(pair.mode);
   const [protectDeletes, setProtectDeletes] = useState<boolean>(pair.protect_deletes);
   const [excludesText, setExcludesText] = useState<string>(pair.excludes.join("\n"));
-  const [backup, setBackup] = useState<PairBackupConfig>(() =>
-    pair.backup ? { ...pair.backup } : defaultBackupConfig(pair.name)
-  );
+  const [backup, setBackup] = useState<PairBackupConfig>(() => {
+    const base = pair.backup ? { ...pair.backup } : defaultBackupConfig(pair.name);
+    return focusBackup ? { ...base, enabled: true } : base;
+  });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const backupSectionRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!focusBackup) return;
+    const raf = window.requestAnimationFrame(() => {
+      backupSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [focusBackup]);
 
   const handleSave = useCallback(async () => {
     if (backup.enabled && !backup.remote_path.trim()) {
@@ -209,11 +221,16 @@ export function EditFolderModal({
           </p>
         </div>
 
-        <BackupConfigSection
-          value={backup}
-          onChange={setBackup}
-          driveQuotaTotal={driveQuotaTotal}
-        />
+        <div
+          ref={backupSectionRef}
+          className={focusBackup ? "rounded-xl ring-2 ring-indigo-500/45" : undefined}
+        >
+          <BackupConfigSection
+            value={backup}
+            onChange={setBackup}
+            driveQuotaTotal={driveQuotaTotal}
+          />
+        </div>
 
         {error && (
           <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-600 dark:text-red-300 select-text">

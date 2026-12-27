@@ -83,7 +83,10 @@ export function FoldersView({
     explanation: FileSyncExplanation;
   } | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
-  const [editingPairId, setEditingPairId] = useState<string | null>(null);
+  const [editingTarget, setEditingTarget] = useState<{
+    pairId: string;
+    focusBackup: boolean;
+  } | null>(null);
   const [excludedModalPairId, setExcludedModalPairId] = useState<string | null>(null);
   const [busyPairCounts, setBusyPairCounts] = useState<Record<string, number>>({});
   const [, setTimeTick] = useState(0);
@@ -389,7 +392,10 @@ export function FoldersView({
                 onSyncNow={() => handleSyncNow(pair, false)}
                 onForceResync={() => handleSyncNow(pair, true)}
                 onRunBackupNow={() => handleRunBackupNow(pair)}
-                onEdit={() => setEditingPairId(pair.id)}
+                onConfigureBackup={() =>
+                  setEditingTarget({ pairId: pair.id, focusBackup: true })
+                }
+                onEdit={() => setEditingTarget({ pairId: pair.id, focusBackup: false })}
                 onTogglePause={() => handleTogglePause(pair)}
                 onToggleProtect={() => handleToggleProtectDeletes(pair)}
                 onOpenLocal={() => safeOpenLocal(pair.local_path)}
@@ -415,18 +421,34 @@ export function FoldersView({
 
       <Suspense fallback={null}>
         {(() => {
-          const editingRaw = editingPairId
-            ? pairs.find((p) => p.id === editingPairId) ?? null
+          const editingRaw = editingTarget
+            ? pairs.find((p) => p.id === editingTarget.pairId) ?? null
             : null;
-          return editingRaw ? (
+          if (!editingRaw || !editingTarget) return null;
+          const liveMeta = snapshot.pair_meta?.[editingRaw.id];
+          const liveEditingPair: SyncPair =
+            liveMeta && editingRaw.backup
+              ? {
+                  ...editingRaw,
+                  backup: {
+                    ...editingRaw.backup,
+                    last_backup_at:
+                      liveMeta.last_backup_at ?? editingRaw.backup.last_backup_at,
+                    last_backup_status:
+                      liveMeta.last_backup_status ?? editingRaw.backup.last_backup_status,
+                  },
+                }
+              : editingRaw;
+          return (
             <EditFolderModal
-              pair={editingRaw}
+              pair={liveEditingPair}
+              focusBackup={editingTarget.focusBackup}
               driveQuotaTotal={driveQuotaTotal}
-              onClose={() => setEditingPairId(null)}
+              onClose={() => setEditingTarget(null)}
               onSaved={onRefresh}
               showToast={showToast}
             />
-          ) : null;
+          );
         })()}
 
         {(() => {
@@ -447,7 +469,9 @@ export function FoldersView({
             <ExcludedItemsModal
               pair={liveExclPair}
               onClose={() => setExcludedModalPairId(null)}
-              onOpenEditExcludes={() => setEditingPairId(liveExclPair.id)}
+              onOpenEditExcludes={() =>
+                setEditingTarget({ pairId: liveExclPair.id, focusBackup: false })
+              }
             />
           );
         })()}
@@ -467,6 +491,7 @@ function PairCard({
   onSyncNow,
   onForceResync,
   onRunBackupNow,
+  onConfigureBackup,
   onEdit,
   onTogglePause,
   onToggleProtect,
@@ -490,6 +515,7 @@ function PairCard({
   onSyncNow: () => void;
   onForceResync: () => void;
   onRunBackupNow: () => void;
+  onConfigureBackup: () => void;
   onEdit: () => void;
   onTogglePause: () => void;
   onToggleProtect: () => void;
@@ -544,9 +570,11 @@ function PairCard({
                 </span>
               )}
               {backupEnabled && pair.backup && (
-                <span
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
-                  title={`Drive:/${pair.backup.remote_path}${
+                <button
+                  type="button"
+                  onClick={onConfigureBackup}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-indigo-500/12 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
+                  title={`${t("backup.edit_tip")} · Drive:/${pair.backup.remote_path}${
                     pair.backup.last_backup_status ? ` · ${pair.backup.last_backup_status}` : ""
                   }`}
                 >
@@ -562,7 +590,7 @@ function PairCard({
                         time: formatRelativeTime(pair.backup.last_backup_at, lang),
                       })
                     : t("backup.badge_scheduled")}
-                </span>
+                </button>
               )}
               <StatusPill status={status} lastSyncAt={pair.last_sync_at} />
             </div>
@@ -606,6 +634,38 @@ function PairCard({
                 <HelpCircle className="w-3 h-3" />
                 {t("folders.why_not_synced")}
               </button>
+              <button
+                type="button"
+                onClick={onConfigureBackup}
+                disabled={isCardBusy}
+                className="inline-flex items-center gap-1 max-w-full text-[0.6875rem] text-indigo-600/85 dark:text-indigo-300/90 hover:text-indigo-700 dark:hover:text-indigo-200 hover:underline transition cursor-pointer disabled:opacity-40"
+                title={
+                  backupEnabled && pair.backup
+                    ? `${t("backup.edit_tip")} (Drive:/${pair.backup.remote_path})`
+                    : t("backup.configure_tip")
+                }
+              >
+                <Archive className="w-3 h-3 shrink-0" />
+                <span className="truncate">
+                  {backupEnabled && pair.backup
+                    ? t("backup.card_summary", {
+                        path: pair.backup.remote_path,
+                        freq:
+                          pair.backup.schedule_kind === "weekly"
+                            ? pair.backup.interval_value === 1
+                              ? t("backup.schedule_weekly")
+                              : `${t("backup.every_prefix")} ${pair.backup.interval_value} ${t(
+                                  "backup.unit_week_many"
+                                )}`
+                            : pair.backup.interval_value === 1
+                            ? t("backup.schedule_monthly")
+                            : `${t("backup.every_prefix")} ${pair.backup.interval_value} ${t(
+                                "backup.unit_month_many"
+                              )}`,
+                      })
+                    : t("backup.configure_link")}
+                </span>
+              </button>
             </div>
           </div>
         </div>
@@ -645,23 +705,29 @@ function PairCard({
               className={`w-4 h-4 ${pair.protect_deletes ? "text-emerald-500" : ""}`}
             />
           </IconAction>
-          {backupEnabled && (
-            <IconAction
-              title={
-                isBackupRunning
+          <IconAction
+            title={
+              backupEnabled
+                ? isBackupRunning
                   ? t("backup.running_pill")
                   : t("backup.run_now_tip")
-              }
-              onClick={onRunBackupNow}
-              disabled={isBackupRunning || isGloballyPaused || isCardBusy}
-            >
-              {isBackupRunning ? (
-                <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
-              ) : (
-                <Archive className="w-4 h-4 text-indigo-500" />
-              )}
-            </IconAction>
-          )}
+                : t("backup.configure_tip")
+            }
+            onClick={backupEnabled ? onRunBackupNow : onConfigureBackup}
+            disabled={
+              backupEnabled
+                ? isBackupRunning || isGloballyPaused || isCardBusy
+                : isCardBusy
+            }
+          >
+            {isBackupRunning ? (
+              <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
+            ) : (
+              <Archive
+                className={`w-4 h-4 ${backupEnabled ? "text-indigo-500" : ""}`}
+              />
+            )}
+          </IconAction>
           <IconAction title={t("folders.action_edit_tip")} onClick={onEdit} disabled={isCardBusy}>
             <SlidersHorizontal className="w-4 h-4" />
           </IconAction>
