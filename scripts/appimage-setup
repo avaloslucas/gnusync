@@ -58,7 +58,7 @@ Opciones:
   --help, -h                    Muestra esta ayuda.
 
 Ejemplos:
-  appimage-setup --install ./GNUSync_0.1.7_amd64.AppImage
+  appimage-setup --install ./GNUSync_0.1.9_amd64.AppImage
   appimage-setup --install ~/Descargas/MiApp-1.2.0-x86_64.AppImage --move
   appimage-setup --install-github avaloslucas/gnusync --name "GNUSync"
   appimage-setup --update avaloslucas/popupclip --name "PopupClip"
@@ -81,24 +81,26 @@ warn() {
   echo "[appimage-setup] AVISO: $*" >&2
 }
 
-to_lower() {
-  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+trim_ws() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
 }
 
 slugify() {
-  local raw="$1"
-  local s
-  s="$(to_lower "$raw")"
+  local s="${1,,}"
   s="$(printf '%s' "$s" | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
-  if [[ -z "$s" ]]; then
-    s="appimage"
-  fi
-  printf '%s' "$s"
+  printf '%s' "${s:-appimage}"
 }
 
 strip_appimage_ext() {
   local name="$1"
-  printf '%s' "$name" | sed -E 's/\.[aA][pP][pP][iI][mM][aA][gG][eE]$//'
+  if [[ "${name,,}" == *.appimage ]]; then
+    printf '%s' "${name:0:$(( ${#name} - 9 ))}"
+  else
+    printf '%s' "$name"
+  fi
 }
 
 # Limpia sufijos de arquitectura, sistema operativo, versión y extensión
@@ -117,8 +119,10 @@ clean_app_name() {
   local match_len=0
   while [[ "$name" != "$prev" ]]; do
     prev="$name"
-    name="$(printf '%s' "$name" | sed -E 's/[[:space:]._-]+$//')"
-    lower_name="$(to_lower "$name")"
+    while [[ "$name" =~ [[:space:]._-]$ ]]; do
+      name="${name%?}"
+    done
+    lower_name="${name,,}"
 
     # Quitar sufijos de arquitectura, SO, empaquetado o canal de lanzamiento
     if [[ "$lower_name" =~ ^(.+)[[:space:]._-]+(amd64|amd|x86_64|x86-64|x86|x64|i386|i686|arm64|aarch64|armv7l|armhf|arm|riscv64|ppc64le|s390x|universal|64bit|32bit|64-bit|32-bit|linux|gnu|portable|release|stable|latest|nightly|beta([0-9.-]*)?|alpha([0-9.-]*)?|rc[0-9.-]*|dev|preview|canary|build[0-9a-z.-]*|glibc[0-9.]*|musl)$ ]]; then
@@ -135,8 +139,9 @@ clean_app_name() {
     fi
   done
 
-  # Reemplazar guiones bajos por espacios y limpiar bordes
-  name="$(printf '%s' "$name" | sed -E 's/_/ /g; s/[[:space:]]+/ /g; s/^[[:space:]-]+//; s/[[:space:]-]+$//')"
+  # Reemplazar guiones bajos por espacios, colapsar espacios y limpiar bordes
+  name="${name//_/ }"
+  name="$(printf '%s' "$name" | sed -E 's/[[:space:]]+/ /g; s/^[[:space:]-]+//; s/[[:space:]-]+$//')"
 
   if [[ -z "$name" ]]; then
     name="$(strip_appimage_ext "$raw")"
@@ -154,9 +159,43 @@ desktop_get_key() {
     /^[[:space:]]*\[Desktop Entry\][[:space:]]*$/ { in_entry=1; next }
     /^[[:space:]]*\[[^]]+\][[:space:]]*$/ { in_entry=0; next }
     in_entry && index($0, k "=") == 1 {
-      val = substr($0, length(k) + 2)
-      print val
+      print substr($0, length(k) + 2)
       exit
+    }
+  ' "$file"
+}
+
+# Lee en una sola pasada de awk todos los campos relevantes de [Desktop Entry]
+# Salida separada por US (\x1f): Name|Exec|Icon|StartupWMClass|SetupFile|SetupPath|SetupIcon|SetupAppIds
+desktop_read_fields() {
+  local file="$1"
+  awk '
+    NR == 1 { sub(/^\xef\xbb\xbf/, "") }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*\[Desktop Entry\][[:space:]]*$/ { in_entry=1; next }
+    /^[[:space:]]*\[[^]]+\][[:space:]]*$/ { in_entry=0; next }
+    in_entry {
+      eq = index($0, "=")
+      if (eq > 1) {
+        k = substr($0, 1, eq - 1)
+        v = substr($0, eq + 1)
+        if (!(k in seen)) {
+          seen[k] = 1
+          vals[k] = v
+        }
+      }
+    }
+    END {
+      sep = "\037"
+      printf "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+        vals["Name"], sep,
+        vals["Exec"], sep,
+        vals["Icon"], sep,
+        vals["StartupWMClass"], sep,
+        vals["X-AppImage-Setup-File"], sep,
+        vals["X-AppImage-Setup-Path"], sep,
+        vals["X-AppImage-Setup-Icon"], sep,
+        vals["X-AppImage-Setup-AppIds"]
     }
   ' "$file"
 }
@@ -175,7 +214,34 @@ extract_exec_path() {
 extract_exec_bin() {
   local exec_path
   exec_path="$(extract_exec_path "$1")"
-  [[ -n "$exec_path" ]] && basename "$exec_path" 2>/dev/null || true
+  [[ -n "$exec_path" ]] && printf '%s' "${exec_path##*/}" || true
+}
+
+# Resuelve el archivo .AppImage asociado a un .desktop (X-AppImage-Setup-File -> Setup-Path -> Exec=)
+resolve_desktop_appimage() {
+  local setup_file="$1"
+  local setup_path="$2"
+  local exec_val="$3"
+  local appdir_real="$4"
+
+  if [[ -n "$setup_file" ]]; then
+    printf '%s' "$setup_file"
+    return 0
+  fi
+  if [[ -n "$setup_path" ]]; then
+    printf '%s' "$setup_path"
+    return 0
+  fi
+  if [[ -n "$exec_val" ]]; then
+    local exec_path exec_real
+    exec_path="$(extract_exec_path "$exec_val")"
+    if [[ -n "$exec_path" ]]; then
+      exec_real="$(realpath -m "$exec_path" 2>/dev/null || true)"
+      if [[ "$exec_real" == "$appdir_real/"* ]] || [[ "${exec_path,,}" == *.appimage ]]; then
+        printf '%s' "$exec_path"
+      fi
+    fi
+  fi
 }
 
 join_unique_csv() {
@@ -183,16 +249,15 @@ join_unique_csv() {
   local out=""
   local item lower_item
   for item in "$@"; do
-    item="$(printf '%s' "$item" | tr -d ',\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    item="${item//,/}"
+    item="${item//$'\r'/}"
+    item="${item//$'\n'/}"
+    item="$(trim_ws "$item")"
     [[ -n "$item" ]] || continue
-    lower_item="$(to_lower "$item")"
+    lower_item="${item,,}"
     if [[ "$seen" != *",$lower_item,"* ]]; then
       seen+="$lower_item,"
-      if [[ -n "$out" ]]; then
-        out+=",$item"
-      else
-        out="$item"
-      fi
+      out+="${out:+,}$item"
     fi
   done
   printf '%s' "$out"
@@ -264,12 +329,8 @@ extract_appimage_assets() {
         done
       }
 
-      if [[ -L "$root/.DirIcon" ]]; then
-        resolve_rel_symlink ".DirIcon"
-      fi
-      if [[ -n "$desktop_rel" && -L "$root/$desktop_rel" ]]; then
-        resolve_rel_symlink "$desktop_rel"
-      fi
+      [[ -L "$root/.DirIcon" ]] && resolve_rel_symlink ".DirIcon"
+      [[ -n "$desktop_rel" && -L "$root/$desktop_rel" ]] && resolve_rel_symlink "$desktop_rel"
 
       # Extraer iconos que coincidan con Icon= del .desktop
       local icon_name=""
@@ -278,6 +339,7 @@ extract_appimage_assets() {
       fi
 
       local icon_candidates=()
+      local path
       if [[ -n "$icon_name" ]]; then
         local base_icon="${icon_name##*/}"
         base_icon="${base_icon%.*}"
@@ -336,8 +398,8 @@ detect_icon_ext() {
     image/webp) echo "webp"; return ;;
   esac
 
-  local lower_name
-  lower_name="$(to_lower "$(basename "$icon_file")")"
+  local lower_name="${icon_file##*/}"
+  lower_name="${lower_name,,}"
   case "$lower_name" in
     *.svg) echo "svg" ;;
     *.png) echo "png" ;;
@@ -353,8 +415,9 @@ pick_best_icon() {
   local icon_name="$2"
   local base_icon=""
   if [[ -n "$icon_name" ]]; then
-    base_icon="$(to_lower "${icon_name##*/}")"
+    base_icon="${icon_name##*/}"
     base_icon="${base_icon%.*}"
+    base_icon="${base_icon,,}"
   fi
 
   local best_file=""
@@ -364,9 +427,10 @@ pick_best_icon() {
   while IFS= read -r -d '' f; do
     [[ -f "$f" && -r "$f" && -s "$f" ]] || continue
 
-    fname="$(basename "$f")"
-    lower_f="$(to_lower "$f")"
-    fbase="$(to_lower "${fname%.*}")"
+    fname="${f##*/}"
+    lower_f="${f,,}"
+    fbase="${fname%.*}"
+    fbase="${fbase,,}"
     ext="$(detect_icon_ext "$f")"
     score=0
 
@@ -424,11 +488,7 @@ rewrite_desktop_file() {
     (( has_name == 0 )) && printf 'Name=%s\n' "$final_name"
     (( has_exec == 0 )) && printf 'Exec="%s" %%U\n' "$dest_appimage"
     if (( has_icon == 0 )); then
-      if [[ -n "$dest_icon" ]]; then
-        printf 'Icon=%s\n' "$dest_icon"
-      else
-        printf 'Icon=application-x-executable\n'
-      fi
+      printf 'Icon=%s\n' "${dest_icon:-application-x-executable}"
     fi
     printf 'X-AppImage-Setup=true\n'
     printf 'X-AppImage-Setup-File=%s\n' "$dest_appimage"
@@ -450,7 +510,8 @@ rewrite_desktop_file() {
         first_line=0
       fi
       line="${line%$'\r'}"
-      trimmed="$(printf '%s' "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+      trimmed="${line#"${line%%[![:space:]]*}"}"
+      trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
 
       if [[ "$trimmed" =~ ^\[[^]]+\]$ ]]; then
         if (( in_entry == 1 )); then
@@ -468,7 +529,7 @@ rewrite_desktop_file() {
 
       if (( in_entry == 1 )); then
         case "$line" in
-          TryExec=*|X-AppImage-Setup=*|X-AppImage-Setup-File=*|X-AppImage-Setup-Icon=*|X-AppImage-Setup-AppIds=*)
+          TryExec=*|X-AppImage-Setup=*|X-AppImage-Setup-File=*|X-AppImage-Setup-Path=*|X-AppImage-Setup-Icon=*|X-AppImage-Setup-AppIds=*)
             continue
             ;;
           Type=*)
@@ -575,24 +636,23 @@ cmd_install() {
   [[ -e "$src_path" ]] || die "No existe el archivo: $src_path"
   [[ -f "$src_path" ]] || die "La ruta no es un archivo regular: $src_path"
 
-  local src_real
+  local src_real filename
   src_real="$(realpath "$src_path")"
-  local filename
-  filename="$(basename "$src_real")"
+  filename="${src_real##*/}"
 
-  local lower_filename
-  lower_filename="$(to_lower "$filename")"
-  if [[ "$lower_filename" != *.appimage ]]; then
+  if [[ "${filename,,}" != *.appimage ]]; then
     warn "El archivo '$filename' no termina en .AppImage; continuando de todos modos..."
   fi
 
   mkdir -p "$APPIMAGE_DIR" "$APPS_DIR" "$ICONS_DIR"
 
-  local dest_appimage="$APPIMAGE_DIR/$filename"
-  local dest_real
+  local appdir_real dest_appimage dest_real
+  appdir_real="$(realpath -m "$APPIMAGE_DIR")"
+  dest_appimage="$APPIMAGE_DIR/$filename"
   dest_real="$(realpath -m "$dest_appimage")"
 
   if [[ "$src_real" != "$dest_real" ]]; then
+    [[ -L "$dest_appimage" ]] && rm -f "$dest_appimage"
     if (( move_mode == 1 )); then
       info "Moviendo $filename a $APPIMAGE_DIR/..."
       mv -f "$src_real" "$dest_appimage"
@@ -617,17 +677,13 @@ cmd_install() {
     found_desktop="$(find -L "$root/usr/share/applications" -maxdepth 1 -type f -name '*.desktop' 2>/dev/null | head -n 1 || true)"
   fi
 
-  local desktop_icon_key=""
-  local orig_name=""
-  local orig_exec_bin=""
-  local orig_wm_class=""
-  local orig_desktop_stem=""
+  local desktop_icon_key="" orig_name="" orig_exec="" orig_exec_bin="" orig_wm_class="" orig_desktop_stem=""
+  local _unused1="" _unused2="" _unused3="" _unused4=""
   if [[ -n "$found_desktop" ]]; then
-    desktop_icon_key="$(desktop_get_key "$found_desktop" "Icon")"
-    orig_name="$(desktop_get_key "$found_desktop" "Name")"
-    orig_wm_class="$(desktop_get_key "$found_desktop" "StartupWMClass")"
-    orig_exec_bin="$(extract_exec_bin "$(desktop_get_key "$found_desktop" "Exec")")"
-    orig_desktop_stem="$(basename "$found_desktop" .desktop)"
+    IFS=$'\x1f' read -r orig_name orig_exec desktop_icon_key orig_wm_class _unused1 _unused2 _unused3 _unused4 < <(desktop_read_fields "$found_desktop")
+    orig_exec_bin="$(extract_exec_bin "$orig_exec")"
+    orig_desktop_stem="${found_desktop##*/}"
+    orig_desktop_stem="${orig_desktop_stem%.desktop}"
   fi
 
   # Nombre limpio para el menú (solo el nombre de la app, sin arquitectura ni versión)
@@ -642,31 +698,52 @@ cmd_install() {
     final_name="$(clean_app_name "$filename")"
   fi
 
-  local slug
+  local slug dest_desktop
   slug="$(slugify "$final_name")"
-  local dest_desktop="$APPS_DIR/${DESKTOP_PREFIX}${slug}.desktop"
+  dest_desktop="$APPS_DIR/${DESKTOP_PREFIX}${slug}.desktop"
 
-  # Si ya existía una versión anterior registrada bajo el mismo slug, recordar su .AppImage para limpiarlo
-  local prev_appimage=""
-  if [[ -f "$dest_desktop" ]]; then
-    prev_appimage="$(desktop_get_key "$dest_desktop" "X-AppImage-Setup-File")"
-    if [[ -z "$prev_appimage" ]]; then
-      prev_appimage="$(desktop_get_key "$dest_desktop" "X-AppImage-Setup-Path")"
+  # Si ya existía una versión anterior registrada bajo el mismo slug (u otro .desktop
+  # duplicado/versionado de la misma app, p. ej. appimage-setup-gnusync_0.1.8_amd64.desktop),
+  # recordar sus .AppImage y lanzadores obsoletos para limpiarlos y actualizar autostart.
+  local prev_appimages=()
+  local stale_desktops=()
+  local stale_icons=()
+  local dest_desktop_real
+  dest_desktop_real="$(realpath -m "$dest_desktop")"
+  local final_name_lower="${final_name,,}"
+
+  shopt -s nullglob
+  local existing_df existing_df_real e_name e_exec e_icon e_wm e_sf e_sp e_si e_ids e_appfile e_slug e_clean_slug
+  for existing_df in "$APPS_DIR/${DESKTOP_PREFIX}"*.desktop; do
+    [[ -f "$existing_df" ]] || continue
+    existing_df_real="$(realpath -m "$existing_df")"
+    IFS=$'\x1f' read -r e_name e_exec e_icon e_wm e_sf e_sp e_si e_ids < <(desktop_read_fields "$existing_df")
+    e_appfile="$(resolve_desktop_appimage "$e_sf" "$e_sp" "$e_exec" "$appdir_real")"
+    e_slug="${existing_df##*/}"
+    e_slug="${e_slug#"$DESKTOP_PREFIX"}"
+    e_slug="${e_slug%.desktop}"
+    e_clean_slug="$(slugify "$(clean_app_name "$e_slug")")"
+
+    if [[ "$existing_df_real" == "$dest_desktop_real" ]]; then
+      [[ -n "$e_appfile" ]] && prev_appimages+=("$e_appfile")
+    elif [[ "${e_name,,}" == "$final_name_lower" ]] || [[ "$e_clean_slug" == "$slug" ]]; then
+      [[ -n "$e_appfile" ]] && prev_appimages+=("$e_appfile")
+      stale_desktops+=("$existing_df_real")
+      [[ -n "$e_si" ]] && stale_icons+=("$e_si")
     fi
-  fi
+  done
+  shopt -u nullglob
 
   # Identificadores útiles para localizar configuración, caché y temporales al desinstalar
-  local cleaned_file_name
+  local cleaned_file_name app_ids_csv
   cleaned_file_name="$(clean_app_name "$filename")"
-  local app_ids_csv
   app_ids_csv="$(join_unique_csv "$final_name" "$slug" "$cleaned_file_name" "$orig_desktop_stem" "$orig_exec_bin" "$orig_wm_class")"
 
   # Limpiar iconos previos con el mismo slug (por si cambió la extensión)
   rm -f "$ICONS_DIR/${slug}."*
 
-  local best_icon=""
+  local best_icon="" dest_icon=""
   best_icon="$(pick_best_icon "$root" "$desktop_icon_key")"
-  local dest_icon=""
   if [[ -n "$best_icon" && -f "$best_icon" ]]; then
     local icon_ext
     icon_ext="$(detect_icon_ext "$best_icon")"
@@ -684,16 +761,65 @@ cmd_install() {
     generate_fallback_desktop "$dest_desktop" "$dest_appimage" "$dest_icon" "$final_name" "$app_ids_csv"
   fi
 
-  # Limpiar versión .AppImage anterior en $APPIMAGE_DIR si cambió el nombre del archivo (ej. v1.4.0 -> v1.5.0)
-  if [[ -n "$prev_appimage" ]]; then
-    local appdir_real prev_real
-    appdir_real="$(realpath -m "$APPIMAGE_DIR")"
-    prev_real="$(realpath -m "$prev_appimage")"
+  # Eliminar lanzadores .desktop duplicados/versionados de la misma app para que GNOME lance la nueva versión
+  local apps_real icons_real stale_df stale_ic stale_ic_real
+  apps_real="$(realpath -m "$APPS_DIR")"
+  icons_real="$(realpath -m "$ICONS_DIR")"
+  for stale_df in "${stale_desktops[@]:-}"; do
+    [[ -n "$stale_df" && -f "$stale_df" && "$stale_df" == "$apps_real/"* ]] || continue
+    rm -f "$stale_df"
+    info "Lanzador obsoleto eliminado: ${stale_df##*/}"
+  done
+  for stale_ic in "${stale_icons[@]:-}"; do
+    [[ -n "$stale_ic" && -f "$stale_ic" ]] || continue
+    stale_ic_real="$(realpath -m "$stale_ic")"
+    if [[ "$stale_ic_real" == "$icons_real/"* && "$stale_ic_real" != "$dest_icon" ]]; then
+      rm -f "$stale_ic_real"
+    fi
+  done
+
+  # Actualizar autostart (~/.config/autostart/*.desktop) si apuntaba a una versión anterior,
+  # y limpiar versiones .AppImage anteriores en $APPIMAGE_DIR.
+  local prev_ai prev_real autostart_dir="$XDG_CONFIG_HOME_DIR/autostart"
+  local seen_prev=$'\n'
+  for prev_ai in "${prev_appimages[@]:-}"; do
+    [[ -n "$prev_ai" ]] || continue
+    prev_real="$(realpath -m "$prev_ai")"
+    [[ "$seen_prev" == *$'\n'"$prev_real"$'\n'* ]] && continue
+    seen_prev+="$prev_real"$'\n'
+
+    if [[ "$prev_real" != "$dest_real" && -d "$autostart_dir" ]]; then
+      shopt -s nullglob
+      local auto_df auto_exec auto_path auto_real
+      for auto_df in "$autostart_dir"/*.desktop; do
+        [[ -f "$auto_df" ]] || continue
+        auto_exec="$(desktop_get_key "$auto_df" "Exec")"
+        auto_path="$(extract_exec_path "$auto_exec")"
+        [[ -n "$auto_path" ]] || continue
+        auto_real="$(realpath -m "$auto_path" 2>/dev/null || true)"
+        if [[ "$auto_real" == "$prev_real" ]]; then
+          local auto_args="" auto_tmp
+          if [[ "$auto_exec" =~ ^\"[^\"]*\"([[:space:]]+.*)$ ]]; then
+            auto_args="${BASH_REMATCH[1]}"
+          elif [[ "$auto_exec" =~ ^[^[:space:]]+([[:space:]]+.*)$ ]]; then
+            auto_args="${BASH_REMATCH[1]}"
+          fi
+          auto_tmp="$(mktemp "${auto_df}.XXXXXX")"
+          NEW_EXEC="Exec=\"${dest_appimage}\"${auto_args}" awk '
+            /^Exec=/ && !done { print ENVIRON["NEW_EXEC"]; done=1; next }
+            { print }
+          ' "$auto_df" > "$auto_tmp" && chmod 0644 "$auto_tmp" && mv -f "$auto_tmp" "$auto_df"
+          info "Autostart actualizado: ${auto_df##*/}"
+        fi
+      done
+      shopt -u nullglob
+    fi
+
     if [[ "$prev_real" != "$dest_real" && -f "$prev_real" && "$prev_real" == "$appdir_real/"* ]]; then
       rm -f "$prev_real"
-      info "Versión anterior eliminada: $(basename "$prev_real")"
+      info "Versión anterior eliminada: ${prev_real##*/}"
     fi
-  fi
+  done
 
   refresh_desktop_caches
 
@@ -730,6 +856,7 @@ cmd_github_install() {
   local json_file="$GH_TMP_DIR/release.json"
   curl -fsSL \
     --proto '=https' --tlsv1.2 \
+    --connect-timeout 15 --max-time 60 \
     -H "Accept: application/vnd.github+json" \
     -H "User-Agent: appimage-setup" \
     "$api_url" -o "$json_file" \
@@ -740,10 +867,11 @@ cmd_github_install() {
 
   local parsed
   parsed="$("$py_cmd" - "$json_file" "$repo" "$host_arch" <<'PY'
-import json, sys
+import json, pathlib, sys
 
 release_path, repo, arch = sys.argv[1], sys.argv[2], sys.argv[3].lower()
-data = json.load(open(release_path, encoding="utf-8"))
+with open(release_path, encoding="utf-8") as fh:
+    data = json.load(fh)
 tag = str(data.get("tag_name") or "").strip()
 assets = data.get("assets") or []
 
@@ -756,6 +884,8 @@ for a in assets:
     name = str(a.get("name") or "")
     low = name.lower()
     if not low.endswith(".appimage"):
+        continue
+    if pathlib.Path(name).name != name or name in (".", "..") or "/" in name or "\\" in name:
         continue
     score = 10
     if any(t in low for t in want_tokens):
@@ -807,31 +937,31 @@ PY
     die "No se encontró ningún archivo .AppImage compatible ($host_arch) en el último release de $repo."
   }
 
-  local tag asset_name app_url sha_url
-  tag="$(printf '%s\n' "$parsed" | sed -n '1p')"
-  asset_name="$(printf '%s\n' "$parsed" | sed -n '2p')"
-  app_url="$(printf '%s\n' "$parsed" | sed -n '3p')"
-  sha_url="$(printf '%s\n' "$parsed" | sed -n '4p')"
+  local parsed_lines=()
+  mapfile -t parsed_lines <<< "$parsed"
+  local tag="${parsed_lines[0]:-}"
+  local asset_name="${parsed_lines[1]:-}"
+  local app_url="${parsed_lines[2]:-}"
+  local sha_url="${parsed_lines[3]:-}"
 
   local dl_file="$GH_TMP_DIR/$asset_name"
   info "Descargando $asset_name (${tag:-latest})..."
-  curl -fSL --proto '=https' --tlsv1.2 -H "User-Agent: appimage-setup" "$app_url" -o "$dl_file" \
+  curl -fSL --proto '=https' --tlsv1.2 --connect-timeout 15 -H "User-Agent: appimage-setup" "$app_url" -o "$dl_file" \
     || die "Falló la descarga de $asset_name desde GitHub Releases."
 
   # Verificar cabecera ELF válida
   "$py_cmd" - "$dl_file" <<'PY' || die "El archivo descargado '$asset_name' no es un binario AppImage/ELF válido."
 import sys
 with open(sys.argv[1], "rb") as fh:
-    magic = fh.read(4)
-if magic != b"\x7fELF":
-    sys.exit(1)
+    if fh.read(4) != b"\x7fELF":
+        sys.exit(1)
 PY
 
   # Verificación SHA-256 fail-closed cuando el release incluye archivo .sha256 o SHA256SUMS
   if [[ -n "$sha_url" ]]; then
     local sha_file="$GH_TMP_DIR/checksum.sha256"
     info "Descargando y verificando integridad SHA-256..."
-    curl -fsSL --proto '=https' --tlsv1.2 -H "User-Agent: appimage-setup" "$sha_url" -o "$sha_file" \
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -H "User-Agent: appimage-setup" "$sha_url" -o "$sha_file" \
       || die "No se pudo descargar el manifiesto SHA-256 oficial del release."
 
     "$py_cmd" - "$dl_file" "$sha_file" "$asset_name" <<'PY' || die "Error de verificación SHA-256 en $asset_name."
@@ -887,35 +1017,26 @@ collect_installed_entries() {
   local desktop_dns=()
   local desktop_sls=()
   local desktop_ids=()
-  local seen_files=()
-  local df appfile exec_path exec_real iconfile dname slug appids appdir_real
+  local seen_files=$'\n'
+  local df appfile iconfile dname slug appids appdir_real
+  local f_name f_exec f_icon f_wm f_sf f_sp f_si f_ids
 
   appdir_real="$(realpath -m "$APPIMAGE_DIR")"
 
   shopt -s nullglob
   for df in "$APPS_DIR/${DESKTOP_PREFIX}"*.desktop; do
-    appfile="$(desktop_get_key "$df" "X-AppImage-Setup-File")"
-    if [[ -z "$appfile" ]]; then
-      appfile="$(desktop_get_key "$df" "X-AppImage-Setup-Path")"
-    fi
-    if [[ -z "$appfile" ]]; then
-      exec_path="$(extract_exec_path "$(desktop_get_key "$df" "Exec")")"
-      if [[ -n "$exec_path" ]]; then
-        exec_real="$(realpath -m "$exec_path" 2>/dev/null || true)"
-        if [[ "$exec_real" == "$appdir_real/"* ]] || [[ "$(to_lower "$exec_path")" == *.appimage ]]; then
-          appfile="$exec_path"
-        fi
-      fi
-    fi
-    iconfile="$(desktop_get_key "$df" "X-AppImage-Setup-Icon")"
-    dname="$(desktop_get_key "$df" "Name")"
-    appids="$(desktop_get_key "$df" "X-AppImage-Setup-AppIds")"
-    slug="$(basename "$df")"
+    [[ -f "$df" ]] || continue
+    IFS=$'\x1f' read -r f_name f_exec f_icon f_wm f_sf f_sp f_si f_ids < <(desktop_read_fields "$df")
+    appfile="$(resolve_desktop_appimage "$f_sf" "$f_sp" "$f_exec" "$appdir_real")"
+    iconfile="$f_si"
+    slug="${df##*/}"
     slug="${slug#"$DESKTOP_PREFIX"}"
     slug="${slug%.desktop}"
-    dname="${dname:-$slug}"
+    dname="${f_name:-$slug}"
+    appids="$f_ids"
+
     if [[ -n "$appfile" ]]; then
-      seen_files+=("$(realpath -m "$appfile")")
+      seen_files+="$(realpath -m "$appfile")"$'\n'
     fi
     desktop_dfs+=("$df")
     desktop_afs+=("$appfile")
@@ -927,20 +1048,13 @@ collect_installed_entries() {
 
   local standalone_lines=()
   if [[ -d "$APPIMAGE_DIR" ]]; then
-    local f f_real fname already clean_n f_slug s idx merged
+    local f f_real fname clean_n f_slug idx merged
     for f in "$APPIMAGE_DIR"/*; do
       [[ -f "$f" ]] || continue
-      fname="$(basename "$f")"
-      [[ "$(to_lower "$fname")" == *.appimage ]] || continue
+      fname="${f##*/}"
+      [[ "${fname,,}" == *.appimage ]] || continue
       f_real="$(realpath -m "$f")"
-      already=0
-      for s in "${seen_files[@]:-}"; do
-        if [[ -n "$s" && "$s" == "$f_real" ]]; then
-          already=1
-          break
-        fi
-      done
-      if (( already == 1 )); then
+      if [[ "$seen_files" == *$'\n'"$f_real"$'\n'* ]]; then
         continue
       fi
 
@@ -953,7 +1067,7 @@ collect_installed_entries() {
       for idx in "${!desktop_sls[@]}"; do
         if [[ "${desktop_sls[$idx]}" == "$f_slug" ]] && [[ -z "${desktop_afs[$idx]}" || ! -f "${desktop_afs[$idx]}" ]]; then
           desktop_afs[$idx]="$f"
-          seen_files+=("$f_real")
+          seen_files+="$f_real"$'\n'
           merged=1
           break
         fi
@@ -984,8 +1098,7 @@ collect_installed_entries() {
 }
 
 is_reserved_name() {
-  local n="$1"
-  case "$n" in
+  case "$1" in
     ""|app|apps|bin|usr|tmp|var|etc|opt|home|root|config|cache|local|share|state|data|linux|gnu|desktop|icons|applications|appimage|appimage-setup|mime|trash|keyrings|systemd|autostart|dconf|gtk-2.0|gtk-3.0|gtk-4.0|qt5ct|qt6ct|fontconfig|pulse|pipewire|mesa_shader_cache|nvidia|gnome|kde|xfce4|ssh|gnupg|git|npm|cargo|rustup|gemini|bash|zsh|profile)
       return 0
       ;;
@@ -1000,16 +1113,15 @@ find_app_data_paths() {
   local app_ids_csv="$3"
   local appimage_file="$4"
 
-  local raw_tokens=()
-  raw_tokens+=("$display_name" "$slug")
+  local raw_tokens=("$display_name" "$slug")
   if [[ -n "$appimage_file" ]]; then
-    raw_tokens+=("$(clean_app_name "$(basename "$appimage_file")")")
+    raw_tokens+=("$(clean_app_name "${appimage_file##*/}")")
   fi
   if [[ -n "$app_ids_csv" ]]; then
     local old_ifs="$IFS"
     IFS=','
     local parts=()
-    read -r -a parts <<< "$app_ids_csv"
+    read -r -a parts <<< "$app_ids_csv" || true
     IFS="$old_ifs"
     raw_tokens+=("${parts[@]}")
   fi
@@ -1020,14 +1132,13 @@ find_app_data_paths() {
   local seen_tok=","
   local tok lower_t compact_t
   for tok in "${raw_tokens[@]}"; do
-    lower_t="$(to_lower "$tok")"
-    lower_t="$(printf '%s' "$lower_t" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    lower_t="$(trim_ws "${tok,,}")"
     [[ ${#lower_t} -ge 3 ]] || continue
     is_reserved_name "$lower_t" && continue
     if [[ "$seen_tok" != *",$lower_t,"* ]]; then
       seen_tok+="$lower_t,"
       tokens+=("$lower_t")
-      compact_t="$(printf '%s' "$lower_t" | tr -d ' _-')"
+      compact_t="${lower_t//[ _-]/}"
       compact_tokens+=("$compact_t")
     fi
   done
@@ -1040,7 +1151,6 @@ find_app_data_paths() {
   add_found_path() {
     local p="$1"
     [[ -e "$p" || -L "$p" ]] || return 0
-    # Nunca incluir directorios raíz ni carpetas del propio appimage-setup
     local p_real
     p_real="$(realpath -m "$p" 2>/dev/null || echo "$p")"
     case "$p_real" in
@@ -1059,10 +1169,10 @@ find_app_data_paths() {
   for xdg_dir in "$XDG_CONFIG_HOME_DIR" "$XDG_DATA_HOME_DIR" "$XDG_CACHE_HOME_DIR" "$XDG_STATE_HOME_DIR"; do
     [[ -d "$xdg_dir" ]] || continue
     while IFS= read -r -d '' entry; do
-      cname="$(basename "$entry")"
-      cname_lower="$(to_lower "$cname")"
+      cname="${entry##*/}"
+      cname_lower="${cname,,}"
       is_reserved_name "$cname_lower" && continue
-      cname_compact="$(printf '%s' "$cname_lower" | tr -d ' _-')"
+      cname_compact="${cname_lower//[ _-]/}"
 
       for idx in "${!tokens[@]}"; do
         t="${tokens[$idx]}"
@@ -1091,8 +1201,9 @@ find_app_data_paths() {
 
   # 2) Carpetas/archivos ocultos directos en $HOME (ej: ~/.gnusync)
   while IFS= read -r -d '' entry; do
-    cname="$(basename "$entry")"
-    cname_lower="$(to_lower "${cname#.}")"
+    cname="${entry##*/}"
+    cname_lower="${cname#.}"
+    cname_lower="${cname_lower,,}"
     is_reserved_name "$cname_lower" && continue
     for t in "${tokens[@]}"; do
       if [[ "$cname_lower" == "$t" ]]; then
@@ -1108,18 +1219,18 @@ find_app_data_paths() {
     temp_roots+=("${XDG_RUNTIME_DIR}")
   fi
 
-  local tmp_root
+  local tmp_root has_mountpoint=0
+  command -v mountpoint >/dev/null 2>&1 && has_mountpoint=1
   for tmp_root in "${temp_roots[@]}"; do
     [[ -d "$tmp_root" ]] || continue
     while IFS= read -r -d '' entry; do
-      # Solo archivos/carpetas propiedad del usuario actual
       [[ -O "$entry" ]] || continue
-      # No tocar puntos de montaje activos (como FUSE .mount_*)
-      if command -v mountpoint >/dev/null 2>&1 && [[ -d "$entry" ]] && mountpoint -q "$entry" 2>/dev/null; then
+      if (( has_mountpoint == 1 )) && [[ -d "$entry" ]] && mountpoint -q "$entry" 2>/dev/null; then
         continue
       fi
-      cname="$(basename "$entry")"
-      cname_lower="$(to_lower "${cname#.}")"
+      cname="${entry##*/}"
+      cname_lower="${cname#.}"
+      cname_lower="${cname_lower,,}"
       [[ "$cname_lower" == appimage-setup* ]] && continue
       for t in "${tokens[@]}"; do
         if [[ "$cname_lower" == "$t" ]] \
@@ -1169,7 +1280,6 @@ prompt_and_clean_app_data() {
   read -r -p "¿Deseas eliminar también estos datos de la aplicación? [s/N]: " reply || true
   if [[ "$reply" =~ ^[sSyY] ]]; then
     for p in "${data_paths[@]}"; do
-      # Validación defensiva antes de borrar
       if [[ -z "$p" || "$p" == "/" || "$p" == "$HOME" ]]; then
         continue
       fi
@@ -1193,13 +1303,28 @@ remove_entry() {
   info "Desinstalando '$display_name'..."
 
   if [[ -n "$desktop_file" && -f "$desktop_file" ]]; then
-    rm -f "$desktop_file"
-    echo "  Eliminado menú     : $desktop_file"
+    local apps_real df_real
+    apps_real="$(realpath -m "$APPS_DIR")"
+    df_real="$(realpath -m "$desktop_file")"
+    if [[ "$df_real" == "$apps_real/"* ]]; then
+      rm -f "$df_real"
+      echo "  Eliminado menú     : $df_real"
+    else
+      warn "Por seguridad no se borró '$df_real' porque está fuera de $APPS_DIR."
+    fi
   fi
 
+  local icons_real
+  icons_real="$(realpath -m "$ICONS_DIR")"
   if [[ -n "$icon_file" && -f "$icon_file" ]]; then
-    rm -f "$icon_file"
-    echo "  Eliminado icono    : $icon_file"
+    local icon_real
+    icon_real="$(realpath -m "$icon_file")"
+    if [[ "$icon_real" == "$icons_real/"* ]]; then
+      rm -f "$icon_real"
+      echo "  Eliminado icono    : $icon_real"
+    else
+      warn "Por seguridad no se borró '$icon_real' porque está fuera de $ICONS_DIR."
+    fi
   elif [[ -n "$slug" ]]; then
     local ic
     shopt -s nullglob
@@ -1286,10 +1411,14 @@ cmd_uninstall() {
       info "Operación cancelada."
       return 0
     fi
-    if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#entries[@]} )); then
+    if [[ ! "$choice" =~ ^[0-9]+$ ]]; then
       die "Selección inválida: $choice"
     fi
-    local chosen="${entries[$((choice - 1))]}"
+    local choice_num=$((10#$choice))
+    if (( choice_num < 1 || choice_num > ${#entries[@]} )); then
+      die "Selección inválida: $choice (debe estar entre 1 y ${#entries[@]})"
+    fi
+    local chosen="${entries[$((choice_num - 1))]}"
     IFS='|' read -r df af ic dn sl ids <<< "$chosen"
     remove_entry "$df" "$af" "$ic" "$dn" "$sl" "$ids"
     return 0
@@ -1310,10 +1439,10 @@ cmd_uninstall() {
     local df af ic dn sl ids af_base dn_lower sl_lower
     for line in "${entries[@]}"; do
       IFS='|' read -r df af ic dn sl ids <<< "$line"
-      af_base=""
-      [[ -n "$af" ]] && af_base="$(to_lower "$(basename "$af")")"
-      dn_lower="$(to_lower "$dn")"
-      sl_lower="$(to_lower "$sl")"
+      af_base="${af##*/}"
+      af_base="${af_base,,}"
+      dn_lower="${dn,,}"
+      sl_lower="${sl,,}"
       if [[ "$target" == "$dn_lower" || "$target" == "$sl_lower" || "$target" == "$af_base" ]]; then
         has_numeric_exact=1
         break
@@ -1328,12 +1457,11 @@ cmd_uninstall() {
   # 1) Coincidencia directa por ruta exacta o nombre exacto de archivo (.AppImage o .desktop)
   # 2) Coincidencia exacta por nombre de aplicación o slug
   # 3) Coincidencia parcial
-  local target_lower
-  target_lower="$(to_lower "$target")"
-  local target_base
-  target_base="$(to_lower "$(basename "$target")")"
+  local target_lower="${target,,}"
+  local target_base="${target##*/}"
+  target_base="${target_base,,}"
   local target_slug
-  target_slug="$(slugify "$(clean_app_name "$(basename "$target")")")"
+  target_slug="$(slugify "$(clean_app_name "${target##*/}")")"
   local target_real=""
   target_real="$(realpath -m "$target" 2>/dev/null || true)"
 
@@ -1349,15 +1477,17 @@ cmd_uninstall() {
     af_real=""
     df_real=""
     if [[ -n "$af" ]]; then
-      af_base="$(to_lower "$(basename "$af")")"
+      af_base="${af##*/}"
+      af_base="${af_base,,}"
       af_real="$(realpath -m "$af" 2>/dev/null || true)"
     fi
     if [[ -n "$df" ]]; then
-      df_base="$(to_lower "$(basename "$df")")"
+      df_base="${df##*/}"
+      df_base="${df_base,,}"
       df_real="$(realpath -m "$df" 2>/dev/null || true)"
     fi
-    dn_lower="$(to_lower "$dn")"
-    sl_lower="$(to_lower "$sl")"
+    dn_lower="${dn,,}"
+    sl_lower="${sl,,}"
 
     if [[ -n "$target_real" && ( ( -n "$af_real" && "$target_real" == "$af_real" ) || ( -n "$df_real" && "$target_real" == "$df_real" ) ) ]] \
       || [[ -n "$af_base" && "$target_base" == "$af_base" ]] \
@@ -1411,6 +1541,17 @@ main() {
 
   while (( $# > 0 )); do
     case "$1" in
+      --)
+        shift
+        if (( $# > 0 )); then
+          if [[ -z "$target" ]]; then
+            target="$1"
+            shift
+          fi
+          (( $# == 0 )) || die "Argumento inesperado: $1"
+        fi
+        break
+        ;;
       --install)
         [[ -z "$action" ]] || die "Solo puedes usar una acción a la vez (--install, --install-github, --update o --uninstall)."
         action="install"

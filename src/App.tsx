@@ -80,6 +80,7 @@ export default function App() {
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [autoStartUpdate, setAutoStartUpdate] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const autoPromptedVersionRef = useRef<string | null>(null);
   const settingsDirtyRef = useRef(false);
 
   const handleSettingsDirtyChange = useCallback((dirty: boolean) => {
@@ -119,14 +120,17 @@ export default function App() {
   );
 
   const checkForUpdates = useCallback(
-    async (silent = true) => {
-      setCheckingUpdates(true);
+    async (silent = true): Promise<boolean> => {
+      if (!silent) {
+        setCheckingUpdates(true);
+      }
       try {
         const info = await invoke<UpdateInfo>("check_for_updates");
         setUpdateInfo(info);
         if (info.update_available) {
           setUpdateBannerDismissed(false);
-          if (!silent) {
+          if (!silent || autoPromptedVersionRef.current !== info.latest_version) {
+            autoPromptedVersionRef.current = info.latest_version;
             setAutoStartUpdate(false);
             setShowUpdateModal(true);
           }
@@ -136,27 +140,40 @@ export default function App() {
             tRef.current("app.update_latest_installed", { version: info.current_version })
           );
         }
+        return true;
       } catch (e) {
         if (!silent) {
           showToast("error", tRef.current("app.update_check_error", { error: String(e) }));
         }
+        return false;
       } finally {
-        setCheckingUpdates(false);
+        if (!silent) {
+          setCheckingUpdates(false);
+        }
       }
     },
     [showToast]
   );
 
-  // Chequeo automático en segundo plano al abrir la app (3 s) y cada 6 horas si sigue abierta en tray
+  // Chequeo automático silencioso al iniciar (1.5 s, con 1 reintento a los 45 s si aún no había red)
+  // y cada 6 horas si sigue abierto en tray. Si no hay actualización disponible, no muestra nada.
   useEffect(() => {
+    let retryTimer: number | null = null;
     const initialTimer = window.setTimeout(() => {
-      checkForUpdates(true);
-    }, 3000);
+      checkForUpdates(true).then((ok) => {
+        if (!ok) {
+          retryTimer = window.setTimeout(() => {
+            checkForUpdates(true);
+          }, 45 * 1000);
+        }
+      });
+    }, 1500);
     const periodicTimer = window.setInterval(() => {
       checkForUpdates(true);
     }, 6 * 60 * 60 * 1000);
     return () => {
       window.clearTimeout(initialTimer);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       window.clearInterval(periodicTimer);
     };
   }, [checkForUpdates]);
@@ -300,6 +317,20 @@ export default function App() {
     refreshBootstrap(true);
   }, [refreshBootstrap]);
 
+  const handleAutoStartUpdate = useCallback(() => {
+    setAutoStartUpdate(true);
+    setShowUpdateModal(true);
+  }, []);
+
+  const handleCloseUpdateModal = useCallback(() => {
+    setShowUpdateModal(false);
+    setAutoStartUpdate(false);
+  }, []);
+
+  const handleDismissUpdateBanner = useCallback(() => {
+    setUpdateBannerDismissed(true);
+  }, []);
+
   if (loading) {
     return (
       <>
@@ -340,29 +371,49 @@ export default function App() {
 
   const { secrets_info, integration, existing_rclone_remotes, gcloud } = bootstrap;
 
+  const showTopUpdateBanner = Boolean(updateInfo?.update_available && !updateBannerDismissed);
+
   // Pantalla de Onboarding si no hay cuenta Google Drive conectada
   if (!config.account) {
     return (
-      <>
-        <Suspense fallback={<ViewFallback />}>
-          <OnboardingView
-            existingRemotes={existing_rclone_remotes}
-            gcloud={gcloud}
-            secretsInfo={secrets_info}
-            detectedJson={detectedOAuthJson}
-            onClearDetectedJson={clearDetectedOAuthJson}
-            onConnected={() => refreshBootstrap(true)}
-            onChangeLanguage={handleChangeLanguage}
-            showToast={showToast}
+      <div className="h-screen w-screen flex flex-col overflow-hidden">
+        {showTopUpdateBanner && updateInfo && (
+          <UpdateBanner
+            updateInfo={updateInfo}
+            onAutoStartUpdate={handleAutoStartUpdate}
+            onOpenUpdate={handleOpenUpdate}
+            onDismiss={handleDismissUpdateBanner}
           />
+        )}
+        <div className="flex-1 min-h-0 overflow-hidden">
+          <Suspense fallback={<ViewFallback />}>
+            <OnboardingView
+              existingRemotes={existing_rclone_remotes}
+              gcloud={gcloud}
+              secretsInfo={secrets_info}
+              detectedJson={detectedOAuthJson}
+              onClearDetectedJson={clearDetectedOAuthJson}
+              onConnected={() => refreshBootstrap(true)}
+              onChangeLanguage={handleChangeLanguage}
+              showToast={showToast}
+            />
+          </Suspense>
+        </div>
+        <Suspense fallback={null}>
+          {showUpdateModal && updateInfo?.update_available && (
+            <UpdateModal
+              updateInfo={updateInfo}
+              autoStart={autoStartUpdate}
+              onClose={handleCloseUpdateModal}
+              showToast={showToast}
+            />
+          )}
         </Suspense>
         <ToastStack toasts={toasts} onDismiss={dismissToast} />
         <ScaleHud visible={scaleHudVisible} scale={uiScale} />
-      </>
+      </div>
     );
   }
-
-  const showTopUpdateBanner = Boolean(updateInfo?.update_available && !updateBannerDismissed);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden">
@@ -388,59 +439,12 @@ export default function App() {
 
       <main className="flex-1 min-w-0 h-screen flex flex-col overflow-hidden">
         {showTopUpdateBanner && updateInfo && (
-          <div className="shrink-0 px-5 py-2.5 bg-[#007AFF]/12 border-b border-[#007AFF]/20 flex flex-wrap items-center justify-between gap-2.5 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
-              <Sparkles className="w-4 h-4 text-[#007AFF] shrink-0" />
-              <span className="truncate">
-                {t("app.update_banner_prefix")}{" "}
-                <strong className="font-semibold">GNUSync v{updateInfo.latest_version}</strong>{" "}
-                <span className="text-black/60 dark:text-white/60">
-                  {t("app.update_banner_current", { version: updateInfo.current_version })}
-                </span>
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              {updateInfo.can_auto_update ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAutoStartUpdate(true);
-                      setShowUpdateModal(true);
-                    }}
-                    className="icloud-btn-primary text-xs py-1 px-3"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    {t("app.update_now")}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleOpenUpdate}
-                    className="icloud-btn-secondary text-xs py-1 px-2.5"
-                  >
-                    {t("app.view_notes")}
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleOpenUpdate}
-                  className="icloud-btn-primary text-xs py-1 px-3"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  {t("app.view_details")}
-                </button>
-              )}
-              <button
-                type="button"
-                aria-label={t("app.dismiss_update_aria")}
-                onClick={() => setUpdateBannerDismissed(true)}
-                className="p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
+          <UpdateBanner
+            updateInfo={updateInfo}
+            onAutoStartUpdate={handleAutoStartUpdate}
+            onOpenUpdate={handleOpenUpdate}
+            onDismiss={handleDismissUpdateBanner}
+          />
         )}
 
         <div className="flex-1 min-h-0 overflow-hidden">
@@ -539,10 +543,7 @@ export default function App() {
           <UpdateModal
             updateInfo={updateInfo}
             autoStart={autoStartUpdate}
-            onClose={() => {
-              setShowUpdateModal(false);
-              setAutoStartUpdate(false);
-            }}
+            onClose={handleCloseUpdateModal}
             showToast={showToast}
           />
         )}
@@ -550,6 +551,72 @@ export default function App() {
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
       <ScaleHud visible={scaleHudVisible} scale={uiScale} />
+    </div>
+  );
+}
+
+function UpdateBanner({
+  updateInfo,
+  onAutoStartUpdate,
+  onOpenUpdate,
+  onDismiss,
+}: {
+  updateInfo: UpdateInfo;
+  onAutoStartUpdate: () => void;
+  onOpenUpdate: () => void;
+  onDismiss: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="shrink-0 px-5 py-2.5 bg-[#007AFF]/12 border-b border-[#007AFF]/20 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+      <div className="flex items-center gap-2 min-w-0">
+        <Sparkles className="w-4 h-4 text-[#007AFF] shrink-0" />
+        <span className="truncate">
+          {t("app.update_banner_prefix")}{" "}
+          <strong className="font-semibold">GNUSync v{updateInfo.latest_version}</strong>{" "}
+          <span className="text-black/60 dark:text-white/60">
+            {t("app.update_banner_current", { version: updateInfo.current_version })}
+          </span>
+        </span>
+      </div>
+      <div className="flex items-center gap-1.5 shrink-0">
+        {updateInfo.can_auto_update ? (
+          <>
+            <button
+              type="button"
+              onClick={onAutoStartUpdate}
+              className="icloud-btn-primary text-xs py-1 px-3"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {t("app.update_now")}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenUpdate}
+              className="icloud-btn-secondary text-xs py-1 px-2.5"
+            >
+              {t("app.view_notes")}
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            onClick={onOpenUpdate}
+            className="icloud-btn-primary text-xs py-1 px-3"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {t("app.view_details")}
+          </button>
+        )}
+        <button
+          type="button"
+          aria-label={t("app.dismiss_update_aria")}
+          onClick={onDismiss}
+          className="p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
     </div>
   );
 }

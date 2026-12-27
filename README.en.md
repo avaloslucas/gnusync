@@ -15,15 +15,14 @@
 
 ---
 
-# GNUSync (v0.2.2)
+# GNUSync (v0.2.3)
 
 **Real-time, iCloud-style Google Drive sync for Linux.** Distributed as a single self-contained `.AppImage`, fully bilingual (**English & Spanish**), with zero middleman servers and zero telemetry.
 
-## ✨ What's New in v0.2.2
+## ✨ What's New in v0.2.3
 
-- **Quick backup access on every folder card:** `FoldersView` cards now display the active backup summary (`Backup to Drive:/{path} · {schedule}`) along with a direct **Configure / Edit backup** shortcut into `EditFolderModal` (fully translated in **English & Spanish**).
-- **Verified backward compatibility:** added unit test coverage ensuring older `config.json` files without a `backup` field load cleanly.
-- *(Builds on `v0.2.1`'s scheduled weekly/monthly dated Google Drive backups, Drive folder picker, and safe automatic retention).*
+- **Silent startup update check (`App.tsx`):** checks GitHub Releases quietly in the background without spinners or noise when already up to date, prompting once per newly available release.
+- **Guaranteed GNOME `.desktop` & autostart launcher sync on update (`updater.rs`, `instance.rs`, `scripts/appimage-setup`):** new `sync_desktop_launchers_for_executable` ensures your desktop menu and autostart always point directly to the newly installed `.AppImage`, cleaning up duplicate launchers and older versions in `~/AppImages/`.
 
 ## Why GNUSync?
 
@@ -34,11 +33,11 @@
 
 ## Quick Start (Linux)
 
-1. Download `GNUSync_0.2.2_amd64.AppImage` from **[Latest Release (v0.2.2)](https://github.com/avaloslucas/gnusync/releases/latest)**.
+1. Download `GNUSync_0.2.3_amd64.AppImage` from **[Latest Release (v0.2.3)](https://github.com/avaloslucas/gnusync/releases/latest)**.
 2. Make it executable and launch it:
    ```bash
-   chmod +x GNUSync_0.2.2_amd64.AppImage
-   ./GNUSync_0.2.2_amd64.AppImage
+   chmod +x GNUSync_0.2.3_amd64.AppImage
+   ./GNUSync_0.2.3_amd64.AppImage
    ```
 3. Integrate it into your application menu directly from the app (or via **[appimage-setup](https://github.com/avaloslucas/appimage-setup/blob/main/README.en.md)**) with automatic **SHA-256** verified updates.
 

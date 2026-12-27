@@ -1,8 +1,8 @@
 use crate::config::AppPaths;
 use crate::system::instance::{
-    clean_appimage_env_std, clean_appimage_env_tokio, ensure_runtime_desktop_icon,
-    get_integration_status, is_running_as_appimage, resolve_appimage_setup_bin,
-    resolve_persistent_executable, sync_autostart_entry,
+    appimage_dir_path, clean_appimage_env_std, clean_appimage_env_tokio, get_integration_status,
+    is_running_as_appimage, resolve_appimage_setup_bin, resolve_persistent_executable,
+    sync_desktop_launchers_for_executable,
 };
 use crate::system::{shared_http_client, shared_updater_http_client};
 use serde::{Deserialize, Serialize};
@@ -553,6 +553,7 @@ where
         let setup_bin = resolve_appimage_setup_bin()
             .ok_or_else(|| UpdateError::InstallFailed("No se encontró appimage-setup".into()))?;
         let old_installed = integration.installed_appimage_path.map(PathBuf::from);
+        let expected_installed = appimage_dir_path().map(|d| d.join(&asset_name));
 
         let mut cmd = Command::new(&setup_bin);
         cmd.arg("--install")
@@ -574,18 +575,21 @@ where
             )));
         }
 
-        let updated_status = get_integration_status(autostart_enabled);
-        let new_installed = updated_status
-            .installed_appimage_path
-            .map(PathBuf::from)
+        let new_installed = expected_installed
             .filter(|p| p.is_file())
+            .or_else(|| {
+                get_integration_status(autostart_enabled)
+                    .installed_appimage_path
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+            })
             .ok_or_else(|| {
                 UpdateError::InstallFailed(
                     "No se encontró el .AppImage recién instalado en ~/AppImages".into(),
                 )
             })?;
 
-        // Limpiar el .AppImage anterior de ~/AppImages si tenía distinto nombre de versión
+        // Limpiar el .AppImage anterior y cualquier versión vieja residual en ~/AppImages
         if let Some(old_p) = old_installed {
             if old_p != new_installed && old_p.is_file() {
                 if let Err(e) = fs::remove_file(&old_p) {
@@ -593,18 +597,45 @@ where
                 }
             }
         }
-
-        ensure_runtime_desktop_icon();
-        if autostart_enabled {
-            let _ = sync_autostart_entry(true);
+        if let Some(dir) = appimage_dir_path() {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p == new_installed || !p.is_file() {
+                        continue;
+                    }
+                    let lower = entry.file_name().to_string_lossy().to_lowercase();
+                    if lower.starts_with("gnusync") && lower.ends_with(".appimage") {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
         }
+
+        // Garantizar que el .desktop de GNOME, cualquier lanzador duplicado y el autostart
+        // apunten al nuevo archivo .AppImage y refrescar las cachés XDG.
+        sync_desktop_launchers_for_executable(&new_installed, autostart_enabled);
         new_installed
     } else {
-        // Modo portable: reemplazar atómicamente el archivo `$APPIMAGE` actual
+        // Modo portable: si el archivo actual tiene nombre versionado (GNUSync_0.x.y_amd64.AppImage),
+        // instalar junto a él con el nuevo nombre y limpiar el anterior; si no, reemplazar en sitio.
         let current_appimage = resolve_persistent_executable();
         let parent = current_appimage.parent().ok_or_else(|| {
             UpdateError::InstallFailed("No se pudo resolver la carpeta del .AppImage actual".into())
         })?;
+        let current_name_lower = current_appimage
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let target_path = if current_name_lower.starts_with("gnusync_")
+            && current_name_lower.ends_with(".appimage")
+        {
+            parent.join(&asset_name)
+        } else {
+            current_appimage.clone()
+        };
+
         let staged = parent.join(format!(".GNUSync.update.{}.tmp", uuid::Uuid::new_v4()));
         if fs::rename(&downloaded_path, &staged).is_err() {
             fs::copy(&downloaded_path, &staged).map_err(|e| {
@@ -615,14 +646,20 @@ where
             })?;
         }
         fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
-        fs::rename(&staged, &current_appimage).map_err(|e| {
+        fs::rename(&staged, &target_path).map_err(|e| {
             let _ = fs::remove_file(&staged);
             UpdateError::InstallFailed(format!(
-                "No se pudo reemplazar {}: {e}",
-                current_appimage.display()
+                "No se pudo instalar {}: {e}",
+                target_path.display()
             ))
         })?;
-        current_appimage
+
+        if target_path != current_appimage && current_appimage.is_file() {
+            let _ = fs::remove_file(&current_appimage);
+        }
+
+        sync_desktop_launchers_for_executable(&target_path, autostart_enabled);
+        target_path
     };
 
     on_progress(UpdateProgress {

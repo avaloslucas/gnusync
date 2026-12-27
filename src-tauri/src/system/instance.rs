@@ -199,28 +199,138 @@ fn refresh_local_desktop_caches(apps_dir: &Path) {
     }
 }
 
-/// Actualiza `StartupWMClass=org.gnusync.app` (y valida `Icon=`) dentro de una entrada
-/// existente creada por `appimage-setup`, para que GNOME Wayland la asocie al `app_id` GTK.
-fn patch_appimage_setup_desktop_entry(desktop_path: &Path, fallback_icon: &str) -> bool {
+/// Extrae la ruta del ejecutable de una línea `Exec=...` de un archivo `.desktop`.
+fn extract_desktop_exec_path(exec_val: &str) -> Option<String> {
+    let trimmed = exec_val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let p = rest[..end].replace("\\\"", "\"");
+        return if p.is_empty() { None } else { Some(p) };
+    }
+    let tok = trimmed.split_whitespace().next()?;
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
+}
+
+/// Determina si un archivo `.desktop` corresponde a GNUSync (por nombre de archivo,
+/// `StartupWMClass`, `Name` o `Exec` apuntando a un `GNUSync*.AppImage`).
+fn is_gnusync_desktop_file(desktop_path: &Path) -> bool {
+    let fname = desktop_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname == "appimage-setup-gnusync.desktop"
+        || fname == "org.gnusync.app.desktop"
+        || fname == "gnusync.desktop"
+        || (fname.starts_with("appimage-setup-gnusync") && fname.ends_with(".desktop"))
+    {
+        return true;
+    }
     let Ok(raw) = fs::read_to_string(desktop_path) else {
         return false;
     };
+    let mut in_entry = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_entry = t == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("StartupWMClass=") {
+            let vl = v.trim().to_ascii_lowercase();
+            if vl == GTK_APP_ID || vl == "gnusync" {
+                return true;
+            }
+        } else if let Some(v) = t.strip_prefix("Exec=") {
+            if let Some(ep) = extract_desktop_exec_path(v) {
+                let base = Path::new(&ep)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if base.starts_with("gnusync") && base.ends_with(".appimage") {
+                    return true;
+                }
+            }
+        } else if let Some(v) = t.strip_prefix("X-AppImage-Setup-File=") {
+            let base = Path::new(v.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if base.starts_with("gnusync") && base.ends_with(".appimage") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parchea un `.desktop` existente para garantizar `StartupWMClass=org.gnusync.app`,
+/// `Icon=` válido y —cuando se proporciona `target_exec`— `Exec=` (incluidas acciones)
+/// y `X-AppImage-Setup-File=` apuntando exactamente al `.AppImage` activo.
+fn patch_desktop_entry(
+    desktop_path: &Path,
+    fallback_icon: &str,
+    target_exec: Option<&Path>,
+) -> bool {
+    let Ok(raw) = fs::read_to_string(desktop_path) else {
+        return false;
+    };
+    let escaped_target = target_exec.map(|p| p.to_string_lossy().replace('"', "\\\""));
+    let raw_target = target_exec.map(|p| p.to_string_lossy().to_string());
+
     let mut lines: Vec<String> = Vec::new();
     let mut saw_wm_class = false;
-    let mut in_entry = false;
+    let mut saw_exec = false;
+    let mut saw_setup_file = false;
+    let mut section = String::new();
+
+    let is_setup_entry = desktop_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("appimage-setup-"))
+        .unwrap_or(false)
+        || raw.contains("X-AppImage-Setup=");
 
     for line in raw.lines() {
         let trimmed = line.trim_end_matches('\r');
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_entry && !saw_wm_class {
-                lines.push(format!("StartupWMClass={GTK_APP_ID}"));
-                saw_wm_class = true;
+            if section == "[Desktop Entry]" {
+                if !saw_wm_class {
+                    lines.push(format!("StartupWMClass={GTK_APP_ID}"));
+                    saw_wm_class = true;
+                }
+                if let Some(ref esc) = escaped_target {
+                    if !saw_exec {
+                        lines.push(format!("Exec=\"{esc}\""));
+                        saw_exec = true;
+                    }
+                }
+                if is_setup_entry {
+                    if let Some(ref rt) = raw_target {
+                        if !saw_setup_file {
+                            lines.push(format!("X-AppImage-Setup-File={rt}"));
+                            saw_setup_file = true;
+                        }
+                    }
+                }
             }
-            in_entry = trimmed == "[Desktop Entry]";
+            section = trimmed.to_string();
             lines.push(trimmed.to_string());
             continue;
         }
-        if in_entry {
+        if section == "[Desktop Entry]" {
             if trimmed.starts_with("StartupWMClass=") {
                 saw_wm_class = true;
                 lines.push(format!("StartupWMClass={GTK_APP_ID}"));
@@ -233,11 +343,73 @@ fn patch_appimage_setup_desktop_entry(desktop_path: &Path, fallback_icon: &str) 
                     continue;
                 }
             }
+            if let Some(ref esc) = escaped_target {
+                if let Some(orig_exec) = trimmed.strip_prefix("Exec=") {
+                    saw_exec = true;
+                    let field_code = orig_exec
+                        .split_whitespace()
+                        .find(|tok| matches!(*tok, "%u" | "%U" | "%f" | "%F"))
+                        .map(|tok| format!(" {tok}"))
+                        .unwrap_or_default();
+                    lines.push(format!("Exec=\"{esc}\"{field_code}"));
+                    continue;
+                }
+                if trimmed.starts_with("TryExec=") {
+                    continue;
+                }
+                if trimmed.starts_with("X-AppImage-Setup-File=") {
+                    saw_setup_file = true;
+                    if let Some(ref rt) = raw_target {
+                        lines.push(format!("X-AppImage-Setup-File={rt}"));
+                    }
+                    continue;
+                }
+                if trimmed.starts_with("X-AppImage-Setup-Path=") {
+                    continue;
+                }
+            }
+        } else if section.starts_with("[Desktop Action ") {
+            if let Some(ref esc) = escaped_target {
+                if let Some(orig_exec) = trimmed.strip_prefix("Exec=") {
+                    let rest = if let Some(after_q) = orig_exec.trim_start().strip_prefix('"') {
+                        after_q
+                            .find('"')
+                            .map(|idx| after_q[idx + 1..].trim())
+                            .unwrap_or("")
+                    } else {
+                        orig_exec
+                            .trim_start()
+                            .split_once(char::is_whitespace)
+                            .map(|(_, r)| r.trim())
+                            .unwrap_or("")
+                    };
+                    if rest.is_empty() {
+                        lines.push(format!("Exec=\"{esc}\""));
+                    } else {
+                        lines.push(format!("Exec=\"{esc}\" {rest}"));
+                    }
+                    continue;
+                }
+            }
         }
         lines.push(trimmed.to_string());
     }
-    if in_entry && !saw_wm_class {
-        lines.push(format!("StartupWMClass={GTK_APP_ID}"));
+    if section == "[Desktop Entry]" {
+        if !saw_wm_class {
+            lines.push(format!("StartupWMClass={GTK_APP_ID}"));
+        }
+        if let Some(ref esc) = escaped_target {
+            if !saw_exec {
+                lines.push(format!("Exec=\"{esc}\""));
+            }
+        }
+        if is_setup_entry {
+            if let Some(ref rt) = raw_target {
+                if !saw_setup_file {
+                    lines.push(format!("X-AppImage-Setup-File={rt}"));
+                }
+            }
+        }
     }
 
     let mut updated = lines.join("\n");
@@ -251,10 +423,7 @@ fn patch_appimage_setup_desktop_entry(desktop_path: &Path, fallback_icon: &str) 
     false
 }
 
-/// Instala los íconos PNG en `~/.local/share/icons/hicolor/` y garantiza una entrada `.desktop`
-/// con `StartupWMClass=org.gnusync.app` (sin `NoDisplay=true`, que rompe `ShellAppSystem` en
-/// GNOME Wayland) ANTES de que GTK inicialice y mapee la ventana principal.
-pub fn ensure_runtime_desktop_icon() {
+fn ensure_hicolor_icons_installed() -> (bool, String) {
     let mut changed = false;
     for (path, bytes) in installed_hicolor_icon_paths() {
         let needs_write = fs::metadata(&path)
@@ -264,11 +433,120 @@ pub fn ensure_runtime_desktop_icon() {
             changed = true;
         }
     }
-
     let icon_val = primary_runtime_icon_path()
         .filter(|p| p.is_file())
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| GTK_APP_ID.to_string());
+    (changed, icon_val)
+}
+
+fn write_runtime_org_desktop(apps_dir: &Path, exec_path: &Path, icon_val: &str) -> bool {
+    let escaped_exec = exec_path.to_string_lossy().replace('"', "\\\"");
+    let desktop_path = apps_dir.join(format!("{GTK_APP_ID}.desktop"));
+    let content = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=GNUSync\n\
+         Comment=Sincronización de Google Drive en tiempo real estilo iCloud\n\
+         Exec=\"{escaped_exec}\"\n\
+         Icon={icon_val}\n\
+         Terminal=false\n\
+         Categories=Utility;Network;FileTools;\n\
+         StartupWMClass={GTK_APP_ID}\n"
+    );
+    let needs_write = fs::read_to_string(&desktop_path)
+        .map(|existing| existing != content)
+        .unwrap_or(true);
+    if needs_write && atomic_write(&desktop_path, content.as_bytes(), Some(0o644)).is_ok() {
+        return true;
+    }
+    false
+}
+
+/// Sincroniza TODOS los lanzadores `.desktop` de GNUSync en `apps_dir` y el autostart
+/// para que apunten inequívocamente a `target_exec` (sin dejar entradas con versiones viejas).
+fn sync_desktop_launchers_in_dir(
+    apps_dir: &Path,
+    target_exec: &Path,
+    icon_val: &str,
+) -> bool {
+    let mut changed = false;
+    let _ = fs::create_dir_all(apps_dir);
+
+    let canonical_setup = apps_dir.join("appimage-setup-gnusync.desktop");
+    let runtime_desktop = apps_dir.join(format!("{GTK_APP_ID}.desktop"));
+    let legacy_desktop = apps_dir.join("gnusync.desktop");
+
+    if legacy_desktop.exists() && fs::remove_file(&legacy_desktop).is_ok() {
+        changed = true;
+    }
+
+    let has_canonical_setup = canonical_setup.is_file();
+    if has_canonical_setup {
+        if runtime_desktop.exists() && fs::remove_file(&runtime_desktop).is_ok() {
+            changed = true;
+        }
+        if patch_desktop_entry(&canonical_setup, icon_val, Some(target_exec)) {
+            changed = true;
+        }
+    } else if write_runtime_org_desktop(apps_dir, target_exec, icon_val) {
+        changed = true;
+    }
+
+    // Revisar cualquier otro `.desktop` de GNUSync en `~/.local/share/applications/`
+    // (ej. versiones antiguas `appimage-setup-gnusync-0.1.x.desktop` o lanzadores manuales)
+    if let Ok(entries) = fs::read_dir(apps_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            if p == canonical_setup || (!has_canonical_setup && p == runtime_desktop) {
+                continue;
+            }
+            if !is_gnusync_desktop_file(&p) {
+                continue;
+            }
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            // Eliminar duplicados viejos de `appimage-setup-gnusync*.desktop`; actualizar cualquier otro
+            if fname.starts_with("appimage-setup-gnusync") {
+                if fs::remove_file(&p).is_ok() {
+                    changed = true;
+                }
+            } else if patch_desktop_entry(&p, icon_val, Some(target_exec)) {
+                changed = true;
+            }
+        }
+    }
+
+    changed
+}
+
+/// Garantiza tras una actualización (o instalación) que TODOS los lanzadores `.desktop` de GNOME
+/// y la entrada de autostart apunten exactamente al nuevo `.AppImage` y refresca las cachés XDG.
+pub fn sync_desktop_launchers_for_executable(target_exec: &Path, autostart_enabled: bool) {
+    let (_, icon_val) = ensure_hicolor_icons_installed();
+    if let Some(apps_dir) = dirs::data_dir().map(|d| d.join("applications")) {
+        let _ = sync_desktop_launchers_in_dir(&apps_dir, target_exec, &icon_val);
+        // Refrescar siempre las cachés XDG tras actualizar versión para que GNOME Shell recargue Exec=
+        refresh_local_desktop_caches(&apps_dir);
+    }
+    if autostart_enabled {
+        let _ = sync_autostart_entry_for_exec(true, Some(target_exec));
+    }
+}
+
+/// Instala los íconos PNG en `~/.local/share/icons/hicolor/` y garantiza una entrada `.desktop`
+/// con `StartupWMClass=org.gnusync.app` (sin `NoDisplay=true`, que rompe `ShellAppSystem` en
+/// GNOME Wayland) ANTES de que GTK inicialice y mapee la ventana principal.
+/// Además auto-repara `Exec=` / `X-AppImage-Setup-File=` si quedaron apuntando a una versión
+/// anterior ya eliminada de `~/AppImages/`.
+pub fn ensure_runtime_desktop_icon() {
+    let (mut changed, icon_val) = ensure_hicolor_icons_installed();
 
     let Some(apps_dir) = dirs::data_dir().map(|d| d.join("applications")) else {
         return;
@@ -281,36 +559,58 @@ pub fn ensure_runtime_desktop_icon() {
     }
 
     if let Some(setup_desktop) = appimage_setup_desktop_path().filter(|p| p.is_file()) {
-        // Instalado vía `appimage-setup`: usar esa única entrada visible y eliminar cualquier shim paralelo
-        let runtime_desktop = apps_dir.join(format!("{GTK_APP_ID}.desktop"));
-        if runtime_desktop.exists() && fs::remove_file(&runtime_desktop).is_ok() {
-            changed = true;
-        }
-        if patch_appimage_setup_desktop_entry(&setup_desktop, &icon_val) {
-            changed = true;
+        // Si el `.desktop` apunta a un AppImage borrado/viejo, o si la instancia actual corre
+        // desde ~/AppImages/ con un archivo distinto, sincronizar automáticamente los lanzadores.
+        let exec_recorded =
+            read_desktop_key(&setup_desktop, "Exec").and_then(|v| extract_desktop_exec_path(&v));
+        let setup_file_recorded = read_desktop_key(&setup_desktop, "X-AppImage-Setup-File");
+        let stale_exec = exec_recorded
+            .as_deref()
+            .map(|p| !Path::new(p).is_file())
+            .unwrap_or(true);
+        let stale_setup_file = setup_file_recorded
+            .as_deref()
+            .map(|p| !Path::new(p).is_file())
+            .unwrap_or(true);
+
+        let running_exec = resolve_persistent_executable();
+        let running_in_appimages = is_running_as_appimage()
+            && appimage_dir_path()
+                .map(|dir| running_exec.starts_with(&dir) && running_exec.is_file())
+                .unwrap_or(false);
+        let running_differs = running_in_appimages
+            && (exec_recorded.as_deref().map(Path::new) != Some(running_exec.as_path())
+                || setup_file_recorded.as_deref().map(Path::new) != Some(running_exec.as_path()));
+
+        let repair_target: Option<PathBuf> = if running_differs {
+            Some(running_exec)
+        } else if stale_exec || stale_setup_file {
+            find_newest_appimage_in_dir()
+                .or_else(|| is_running_as_appimage().then_some(running_exec))
+                .filter(|p| p.is_file())
+        } else {
+            None
+        };
+
+        if let Some(ref target) = repair_target {
+            if sync_desktop_launchers_in_dir(&apps_dir, target, &icon_val) {
+                changed = true;
+            }
+        } else {
+            let runtime_desktop = apps_dir.join(format!("{GTK_APP_ID}.desktop"));
+            if runtime_desktop.exists() && fs::remove_file(&runtime_desktop).is_ok() {
+                changed = true;
+            }
+            if patch_desktop_entry(&setup_desktop, &icon_val, None) {
+                changed = true;
+            }
         }
     } else {
         // Ejecución directa del `.AppImage` (aún no instalado con `appimage-setup`):
         // escribir `org.gnusync.app.desktop` (nombre idéntico al GTK app_id, sin `NoDisplay=true`)
         // para que GNOME Wayland / KDE muestren el ícono en Dock y Alt+Tab desde el primer instante.
         let exec_path = resolve_persistent_executable();
-        let escaped_exec = exec_path.to_string_lossy().replace('"', "\\\"");
-        let desktop_path = apps_dir.join(format!("{GTK_APP_ID}.desktop"));
-        let content = format!(
-            "[Desktop Entry]\n\
-             Type=Application\n\
-             Name=GNUSync\n\
-             Comment=Sincronización de Google Drive en tiempo real estilo iCloud\n\
-             Exec=\"{escaped_exec}\"\n\
-             Icon={icon_val}\n\
-             Terminal=false\n\
-             Categories=Utility;Network;FileTools;\n\
-             StartupWMClass={GTK_APP_ID}\n"
-        );
-        let needs_write = fs::read_to_string(&desktop_path)
-            .map(|existing| existing != content)
-            .unwrap_or(true);
-        if needs_write && atomic_write(&desktop_path, content.as_bytes(), Some(0o644)).is_ok() {
+        if write_runtime_org_desktop(&apps_dir, &exec_path, &icon_val) {
             changed = true;
         }
     }
@@ -331,7 +631,7 @@ fn cleanup_runtime_desktop_icon() {
     }
 }
 
-fn appimage_dir_path() -> Option<PathBuf> {
+pub fn appimage_dir_path() -> Option<PathBuf> {
     if let Ok(custom) = std::env::var("APPIMAGE_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
@@ -339,6 +639,29 @@ fn appimage_dir_path() -> Option<PathBuf> {
         }
     }
     dirs::home_dir().map(|h| h.join("AppImages"))
+}
+
+fn find_newest_appimage_in_dir() -> Option<PathBuf> {
+    let dir = appimage_dir_path()?;
+    let entries = fs::read_dir(&dir).ok()?;
+    let mut matches: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name_lower = entry.file_name().to_string_lossy().to_lowercase();
+        if name_lower.starts_with("gnusync") && name_lower.ends_with(".appimage") {
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            matches.push((mtime, name_lower, path));
+        }
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    matches.into_iter().next().map(|(_, _, p)| p)
 }
 
 fn read_desktop_key(file: &Path, key: &str) -> Option<String> {
@@ -366,41 +689,26 @@ fn find_installed_gnusync_appimage() -> (Option<PathBuf>, Option<PathBuf>) {
                 return (Some(p), desktop_file);
             }
         }
-    }
-
-    if let Some(dir) = appimage_dir_path() {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let name_lower = entry.file_name().to_string_lossy().to_lowercase();
-                if name_lower.starts_with("gnusync") && name_lower.ends_with(".appimage") {
-                    return (Some(path), desktop_file);
+        if let Some(exec_val) = read_desktop_key(df, "Exec") {
+            if let Some(exec_path) = extract_desktop_exec_path(&exec_val) {
+                let p = PathBuf::from(&exec_path);
+                if p.is_file() {
+                    return (Some(p), desktop_file);
                 }
             }
         }
     }
 
-    (None, desktop_file)
+    (find_newest_appimage_in_dir(), desktop_file)
 }
 
 /// Localiza el binario/script `appimage-setup`:
-/// 1. Embebido junto al binario actual (`/tmp/.mount_.../usr/bin/appimage-setup`)
-/// 2. `~/.local/bin/appimage-setup` (aunque no esté en `$PATH` desde GNOME)
-/// 3. Cualquier directorio en `$PATH`
-/// 4. Ruta de desarrollo `scripts/appimage-setup`
+/// 1. `~/.local/bin/appimage-setup` (prioritario para usar siempre la versión más reciente del usuario)
+/// 2. Cualquier directorio en `$PATH`
+/// 3. `/usr/local/bin/appimage-setup` o `/usr/bin/appimage-setup`
+/// 4. Embebido junto al binario actual (`/tmp/.mount_.../usr/bin/appimage-setup`)
+/// 5. Ruta de desarrollo `scripts/appimage-setup`
 pub fn resolve_appimage_setup_bin() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let bundled = dir.join("appimage-setup");
-            if bundled.is_file() {
-                return Some(bundled);
-            }
-        }
-    }
-
     if let Some(home) = dirs::home_dir() {
         let user_bin = home.join(".local").join("bin").join("appimage-setup");
         if user_bin.is_file() {
@@ -421,6 +729,15 @@ pub fn resolve_appimage_setup_bin() -> Option<PathBuf> {
         let p = PathBuf::from(sys);
         if p.is_file() {
             return Some(p);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("appimage-setup");
+            if bundled.is_file() {
+                return Some(bundled);
+            }
         }
     }
 
@@ -467,8 +784,10 @@ fn render_desktop_entry(exec_path: &Path, minimized: bool) -> String {
     )
 }
 
-/// Activa o desactiva `~/.config/autostart/gnusync.desktop` usando el `.AppImage` instalado (si existe) o `$APPIMAGE`.
-pub fn sync_autostart_entry(enabled: bool) -> Result<(), InstanceError> {
+fn sync_autostart_entry_for_exec(
+    enabled: bool,
+    explicit_exec: Option<&Path>,
+) -> Result<(), InstanceError> {
     let Some(desktop_path) = autostart_desktop_path() else {
         return Ok(());
     };
@@ -479,11 +798,21 @@ pub fn sync_autostart_entry(enabled: bool) -> Result<(), InstanceError> {
         return Ok(());
     }
 
-    let (installed_appimage, _) = find_installed_gnusync_appimage();
-    let exec_path = installed_appimage.unwrap_or_else(resolve_persistent_executable);
+    let exec_path = match explicit_exec {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let (installed_appimage, _) = find_installed_gnusync_appimage();
+            installed_appimage.unwrap_or_else(resolve_persistent_executable)
+        }
+    };
     let content = render_desktop_entry(&exec_path, true);
     atomic_write(&desktop_path, content.as_bytes(), Some(0o644))?;
     Ok(())
+}
+
+/// Activa o desactiva `~/.config/autostart/gnusync.desktop` usando el `.AppImage` instalado (si existe) o `$APPIMAGE`.
+pub fn sync_autostart_entry(enabled: bool) -> Result<(), InstanceError> {
+    sync_autostart_entry_for_exec(enabled, None)
 }
 
 /// Auto-repara el archivo autostart si el usuario movió o actualizó el `.AppImage` de ruta,
@@ -560,11 +889,14 @@ pub async fn install_via_appimage_setup(
         )));
     }
 
-    // Actualizar shims de ícono y autostart para que apunten al AppImage recién instalado
-    ensure_runtime_desktop_icon();
-    if autostart_enabled {
-        let _ = sync_autostart_entry(true);
-    }
+    // Garantizar que todos los lanzadores .desktop de GNOME y el autostart apunten al nuevo .AppImage
+    let installed_target = current
+        .file_name()
+        .and_then(|n| appimage_dir_path().map(|d| d.join(n)))
+        .filter(|p| p.is_file())
+        .or_else(|| find_installed_gnusync_appimage().0)
+        .unwrap_or(current);
+    sync_desktop_launchers_for_executable(&installed_target, autostart_enabled);
 
     Ok(get_integration_status(autostart_enabled))
 }
@@ -735,20 +1067,74 @@ mod tests {
         let desktop = tmp.path().join("appimage-setup-gnusync.desktop");
         fs::write(
             &desktop,
-            "[Desktop Entry]\nType=Application\nName=GNUSync\nExec=\"/home/lucas/AppImages/GNUSync.AppImage\"\nIcon=/nonexistent/icon.png\nStartupWMClass=gnusync\n",
+            "[Desktop Entry]\nType=Application\nName=GNUSync\nExec=\"/home/lucas/AppImages/GNUSync_0.2.1_amd64.AppImage\" %U\nIcon=/nonexistent/icon.png\nStartupWMClass=gnusync\nX-AppImage-Setup=true\nX-AppImage-Setup-File=/home/lucas/AppImages/GNUSync_0.2.1_amd64.AppImage\n",
         )
         .unwrap();
-        assert!(patch_appimage_setup_desktop_entry(
+        let new_exec = Path::new("/home/lucas/AppImages/GNUSync_0.2.3_amd64.AppImage");
+        assert!(patch_desktop_entry(
             &desktop,
-            "/tmp/fallback.png"
+            "/tmp/fallback.png",
+            Some(new_exec)
         ));
         let patched = fs::read_to_string(&desktop).unwrap();
         assert!(patched.contains("StartupWMClass=org.gnusync.app"));
         assert!(patched.contains("Icon=/tmp/fallback.png"));
+        assert!(patched.contains("Exec=\"/home/lucas/AppImages/GNUSync_0.2.3_amd64.AppImage\" %U"));
+        assert!(patched.contains("X-AppImage-Setup-File=/home/lucas/AppImages/GNUSync_0.2.3_amd64.AppImage"));
+        assert!(!patched.contains("0.2.1"));
         // Idempotente en segunda pasada
-        assert!(!patch_appimage_setup_desktop_entry(
+        assert!(!patch_desktop_entry(
             &desktop,
-            "/tmp/fallback.png"
+            "/tmp/fallback.png",
+            Some(new_exec)
         ));
+    }
+
+    #[test]
+    fn sync_desktop_launchers_updates_canonical_and_cleans_stale_duplicates() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("applications");
+        fs::create_dir_all(&apps_dir).unwrap();
+
+        let canonical = apps_dir.join("appimage-setup-gnusync.desktop");
+        let stale_dup = apps_dir.join("appimage-setup-gnusync-0.2.1.desktop");
+        let shim = apps_dir.join("org.gnusync.app.desktop");
+        let custom = apps_dir.join("mi-lanzador-custom.desktop");
+
+        fs::write(
+            &canonical,
+            "[Desktop Entry]\nType=Application\nName=GNUSync\nExec=\"/home/lucas/AppImages/GNUSync_0.2.1_amd64.AppImage\"\nX-AppImage-Setup=true\nX-AppImage-Setup-File=/home/lucas/AppImages/GNUSync_0.2.1_amd64.AppImage\n",
+        )
+        .unwrap();
+        fs::write(
+            &stale_dup,
+            "[Desktop Entry]\nType=Application\nName=GNUSync\nExec=\"/home/lucas/AppImages/GNUSync_0.2.1_amd64.AppImage\"\n",
+        )
+        .unwrap();
+        fs::write(
+            &shim,
+            "[Desktop Entry]\nType=Application\nName=GNUSync\nExec=\"/home/lucas/AppImages/GNUSync_0.2.1_amd64.AppImage\"\nStartupWMClass=org.gnusync.app\n",
+        )
+        .unwrap();
+        fs::write(
+            &custom,
+            "[Desktop Entry]\nType=Application\nName=Mi GNUSync\nExec=\"/home/lucas/AppImages/GNUSync_0.2.1_amd64.AppImage\"\n",
+        )
+        .unwrap();
+
+        let new_bin = Path::new("/home/lucas/AppImages/GNUSync_0.2.3_amd64.AppImage");
+        assert!(sync_desktop_launchers_in_dir(&apps_dir, new_bin, "/tmp/icon.png"));
+
+        assert!(!stale_dup.exists(), "duplicado viejo de appimage-setup debe eliminarse");
+        assert!(!shim.exists(), "shim org.gnusync.app.desktop debe eliminarse si existe el canónico");
+
+        let canonical_txt = fs::read_to_string(&canonical).unwrap();
+        assert!(canonical_txt.contains("Exec=\"/home/lucas/AppImages/GNUSync_0.2.3_amd64.AppImage\""));
+        assert!(canonical_txt.contains("X-AppImage-Setup-File=/home/lucas/AppImages/GNUSync_0.2.3_amd64.AppImage"));
+        assert!(!canonical_txt.contains("0.2.1"));
+
+        let custom_txt = fs::read_to_string(&custom).unwrap();
+        assert!(custom_txt.contains("Exec=\"/home/lucas/AppImages/GNUSync_0.2.3_amd64.AppImage\""));
+        assert!(!custom_txt.contains("0.2.1"));
     }
 }
