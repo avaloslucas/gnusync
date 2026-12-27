@@ -144,6 +144,7 @@ pub struct SyncCoordinator {
     sync_semaphore: Arc<Semaphore>,
     poller_reset: Arc<Notify>,
     timer_notify: Arc<Notify>,
+    emit_lock: Arc<Mutex<()>>,
     inner: Arc<Mutex<CoordinatorInner>>,
     ui_sink: Arc<RwLock<Arc<dyn UiEventSink>>>,
 }
@@ -197,6 +198,7 @@ impl SyncCoordinator {
             sync_semaphore: Arc::new(Semaphore::new(2)),
             poller_reset: Arc::new(Notify::new()),
             timer_notify: Arc::new(Notify::new()),
+            emit_lock: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(CoordinatorInner {
                 global_paused: false,
                 paused_until: None,
@@ -734,6 +736,52 @@ impl SyncCoordinator {
         self.emit_snapshot().await;
     }
 
+    /// Cancela y espera procesos rclone activos al cambiar de cuenta Google Drive,
+    /// pausando y limpiando estados/conflictos heredados antes de borrar `bisync_workdir`.
+    pub async fn on_account_switched(self: &Arc<Self>) {
+        self.token_coord.invalidate_cache();
+        let active_ids: Vec<String> = {
+            let mut inner = self.inner.lock().await;
+            inner.pending_reruns.clear();
+            inner.local_delete_bursts.clear();
+            inner
+                .running_cancels
+                .iter()
+                .map(|(pid, tx)| {
+                    let _ = tx.send(true);
+                    pid.clone()
+                })
+                .collect()
+        };
+        if !active_ids.is_empty() {
+            self.wait_for_pairs_stopped(&active_ids, 5500).await;
+        }
+        let pair_ids: Vec<String> = {
+            let cfg = self.config.read().await;
+            cfg.pairs.iter().map(|p| p.id.clone()).collect()
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            inner.running_cancels.clear();
+            inner.pending_reruns.clear();
+            inner.local_delete_bursts.clear();
+            inner.auth_expired = false;
+            for st in inner.pair_states.values_mut() {
+                st.status = PairRuntimeStatus::Paused;
+                st.status_message = None;
+                st.last_error = None;
+                st.pending_approval = None;
+            }
+        }
+        let db = self.db.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for pid in pair_ids {
+                let _ = db.resolve_conflicts_for_pair(&pid);
+            }
+        })
+        .await;
+    }
+
     /// Re-inicializa watchers, poller y limpia `auth_expired` tras conectar o reconectar cuenta.
     pub async fn on_account_reconnected(self: &Arc<Self>) {
         self.token_coord.invalidate_cache();
@@ -932,6 +980,7 @@ impl SyncCoordinator {
     }
 
     pub async fn emit_snapshot(&self) {
+        let _guard = self.emit_lock.lock().await;
         let snap = self.snapshot().await;
         let sink = self.ui_sink.read().await.clone();
         sink.emit_snapshot(&snap);
@@ -1156,19 +1205,8 @@ impl SyncCoordinator {
     /// Ejecuta "Aprobar esta vez" desde `SafetyApprovalModal` con verificación estricta anti-TOCTOU
     /// y reserva atómica de `running_cancels` antes del dry-run para evitar dobles clics concurrentes.
     pub async fn approve_safety_deletes(self: &Arc<Self>, pair_id: &str) -> Result<(), String> {
-        let (pending, pair, settings, using_custom_oauth, cancel_rx) = {
-            let mut inner = self.inner.lock().await;
-            if inner.running_cancels.contains_key(pair_id) {
-                return Err("Esta carpeta ya tiene una sincronización o verificación en curso.".into());
-            }
-            let pending = inner
-                .pair_states
-                .get(pair_id)
-                .and_then(|s| s.pending_approval.clone())
-                .ok_or_else(|| "No hay una aprobación de seguridad pendiente para esta carpeta.".to_string())?;
-            if pending.is_circuit_breaker {
-                return Err("Este bloqueo es del disyuntor de seguridad (sin lista de borrados). Usá 'Re-verificar ahora' o 'Fusionar sin borrar nada'.".into());
-            }
+        // Respetar orden global de locks `config -> inner` para evitar deadlocks con `config.write()`.
+        let (pair, settings, using_custom_oauth) = {
             let cfg = self.config.read().await;
             let pair = cfg
                 .pairs
@@ -1181,9 +1219,24 @@ impl SyncCoordinator {
                 .as_ref()
                 .map(|a| a.using_custom_oauth)
                 .unwrap_or(false);
+            (pair, cfg.settings.clone(), custom)
+        };
+        let (pending, cancel_rx) = {
+            let mut inner = self.inner.lock().await;
+            if inner.running_cancels.contains_key(pair_id) {
+                return Err("Esta carpeta ya tiene una sincronización o verificación en curso.".into());
+            }
+            let pending = inner
+                .pair_states
+                .get(pair_id)
+                .and_then(|s| s.pending_approval.clone())
+                .ok_or_else(|| "No hay una aprobación de seguridad pendiente para esta carpeta.".to_string())?;
+            if pending.is_circuit_breaker {
+                return Err("Este bloqueo es del disyuntor de seguridad (sin lista de borrados). Usá 'Re-verificar ahora' o 'Fusionar sin borrar nada'.".into());
+            }
             let (cancel_tx, cancel_rx) = watch::channel(false);
             inner.running_cancels.insert(pair_id.to_string(), cancel_tx);
-            (pending, pair, cfg.settings.clone(), custom, cancel_rx)
+            (pending, cancel_rx)
         };
 
         // Cierre anti-TOCTOU: repetimos dry-run rápido y comprobamos que NO aparecieron borrados nuevos
@@ -1392,34 +1445,36 @@ impl SyncCoordinator {
         safe_merge_only: bool,
     ) -> Option<watch::Receiver<bool>> {
         let pair_id = pair_id.to_string();
-        let (pair, settings) = {
+        let pair_and_settings = {
             let cfg = self.config.read().await;
-            match cfg.pairs.iter().find(|p| p.id == pair_id).cloned() {
-                Some(p) => (p, cfg.settings.clone()),
-                None => {
-                    let mut inner = self.inner.lock().await;
-                    inner.running_cancels.remove(&pair_id);
-                    inner.pending_reruns.remove(&pair_id);
-                    return None;
-                }
-            }
+            cfg.pairs
+                .iter()
+                .find(|p| p.id == pair_id)
+                .cloned()
+                .map(|p| (p, cfg.settings.clone()))
+        };
+        let Some((pair, settings)) = pair_and_settings else {
+            let mut inner = self.inner.lock().await;
+            inner.running_cancels.remove(&pair_id);
+            inner.pending_reruns.remove(&pair_id);
+            return None;
         };
 
         let policy = ContextPolicy::from(&settings);
 
+        if *cancel_rx.borrow() {
+            let mut inner = self.inner.lock().await;
+            inner.running_cancels.remove(&pair_id);
+            Self::apply_cancelled_status(&mut inner, &pair_id, policy);
+            drop(inner);
+            self.emit_snapshot().await;
+            return None;
+        }
+
         // Limitar concurrencia global de procesos rclone (máx. 2 en paralelo) respetando cancelación
         let mut wait_cancel = cancel_rx.clone();
         let _sync_permit = tokio::select! {
-            permit = self.sync_semaphore.acquire() => {
-                match permit {
-                    Ok(p) => p,
-                    Err(_) => {
-                        let mut inner = self.inner.lock().await;
-                        inner.running_cancels.remove(&pair_id);
-                        return None;
-                    }
-                }
-            }
+            biased;
             _ = wait_cancel.changed() => {
                 if *wait_cancel.borrow() {
                     let mut inner = self.inner.lock().await;
@@ -1438,7 +1493,26 @@ impl SyncCoordinator {
                     }
                 }
             }
+            permit = self.sync_semaphore.acquire() => {
+                match permit {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let mut inner = self.inner.lock().await;
+                        inner.running_cancels.remove(&pair_id);
+                        return None;
+                    }
+                }
+            }
         };
+
+        if *cancel_rx.borrow() {
+            let mut inner = self.inner.lock().await;
+            inner.running_cancels.remove(&pair_id);
+            Self::apply_cancelled_status(&mut inner, &pair_id, policy);
+            drop(inner);
+            self.emit_snapshot().await;
+            return None;
+        }
 
         let delete_burst = {
             let mut inner = self.inner.lock().await;
@@ -1741,7 +1815,10 @@ impl SyncCoordinator {
                         if buf.len() >= 50 {
                             let to_flush = std::mem::take(&mut *buf);
                             drop(buf);
-                            let _ = db_ref.record_activities_batch(&to_flush);
+                            let db_bg = db_ref.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _ = db_bg.record_activities_batch(&to_flush);
+                            });
                         }
                     }
                 }
@@ -1890,9 +1967,10 @@ impl SyncCoordinator {
                         p.filters_hash = Some(outcome.filters_hash);
                         p.skipped_gdocs_count = gdocs;
                         p.skipped_excluded_count = post_excluded;
-                        let used_copy_fallback = safe_merge_only
-                            || (pair.mode == SyncMode::Bidirectional && pair.protect_deletes);
-                        if !used_copy_fallback {
+                        if safe_merge_only && pair.mode == SyncMode::Bidirectional {
+                            // `copy --update` no actualiza listados `.lst` de bisync; forzar --resync en la próxima pasada
+                            p.initialized = false;
+                        } else if !(pair.mode == SyncMode::Bidirectional && pair.protect_deletes) {
                             p.initialized = true;
                         }
                     }
@@ -1956,6 +2034,32 @@ impl SyncCoordinator {
                         pair.last_known_file_count,
                         &settings,
                     ),
+                    Err(RcloneError::Cancelled) => {
+                        {
+                            let mut inner = self.inner.lock().await;
+                            inner.running_cancels.remove(&pair_id);
+                            Self::apply_cancelled_status(&mut inner, &pair_id, policy);
+                        }
+                        self.emit_snapshot().await;
+                        return None;
+                    }
+                    Err(RcloneError::AuthExpired) => {
+                        let structured =
+                            classify_rclone_error(&RcloneError::AuthExpired, using_custom_oauth);
+                        {
+                            let mut inner = self.inner.lock().await;
+                            inner.running_cancels.remove(&pair_id);
+                            inner.pending_reruns.remove(&pair_id);
+                            inner.auth_expired = true;
+                            if let Some(st) = inner.pair_states.get_mut(&pair_id) {
+                                st.status = PairRuntimeStatus::Error;
+                                st.status_message = Some(structured.message.clone());
+                                st.last_error = Some(structured);
+                            }
+                        }
+                        self.emit_snapshot().await;
+                        return None;
+                    }
                     Err(_) => None,
                 };
                 let msg = pending
@@ -1995,12 +2099,35 @@ impl SyncCoordinator {
                 .await;
             }
             Err(RcloneError::Cancelled) => {
-                {
+                let pair_still_active = {
+                    let cfg = self.config.read().await;
+                    cfg.pairs
+                        .iter()
+                        .find(|p| p.id == pair_id)
+                        .map(|p| p.enabled && !p.paused)
+                        .unwrap_or(false)
+                };
+                let next_cancel_rx = {
                     let mut inner = self.inner.lock().await;
-                    inner.running_cancels.remove(&pair_id);
-                    Self::apply_cancelled_status(&mut inner, &pair_id, policy);
-                }
+                    let wants_rerun = inner.pending_reruns.remove(&pair_id);
+                    let blocked = inner.global_paused
+                        || Self::compute_context_pause_reason(&inner, policy).is_some();
+                    if wants_rerun && pair_still_active && !blocked {
+                        let (new_tx, new_rx) = watch::channel(false);
+                        inner.running_cancels.insert(pair_id.clone(), new_tx);
+                        if let Some(st) = inner.pair_states.get_mut(&pair_id) {
+                            st.status = PairRuntimeStatus::Queued;
+                            st.status_message = None;
+                        }
+                        Some(new_rx)
+                    } else {
+                        inner.running_cancels.remove(&pair_id);
+                        Self::apply_cancelled_status(&mut inner, &pair_id, policy);
+                        None
+                    }
+                };
                 self.emit_snapshot().await;
+                return next_cancel_rx;
             }
             Err(err) => {
                 let structured = classify_rclone_error(&err, using_custom_oauth);

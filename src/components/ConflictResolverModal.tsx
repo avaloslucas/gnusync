@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
@@ -27,6 +27,15 @@ export function ConflictResolverModal({
   showToast,
 }: ConflictResolverModalProps) {
   const { lang, t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [conflicts, setConflicts] = useState<ConflictRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [preview, setPreview] = useState<ConflictPreview | null>(null);
@@ -38,11 +47,12 @@ export function ConflictResolverModal({
     "keep_local" | "keep_drive" | "keep_both" | null
   >(null);
 
-  const loadConflicts = async () => {
+  const loadConflicts = useCallback(async () => {
     setLoading(true);
     setListError(null);
     try {
       const list = await invoke<ConflictRecord[]>("list_conflicts");
+      if (!mountedRef.current) return;
       setConflicts(list);
       if (list.length > 0) {
         setSelectedId(list[0].id);
@@ -51,15 +61,19 @@ export function ConflictResolverModal({
         setPreview(null);
       }
     } catch (e) {
-      setListError(t("conflicts.load_error", { error: String(e) }));
+      if (mountedRef.current) {
+        setListError(tRef.current("conflicts.load_error", { error: String(e) }));
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
     loadConflicts();
-  }, []);
+  }, [loadConflicts]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -74,7 +88,7 @@ export function ConflictResolverModal({
       .catch((e) => {
         if (!cancelled) {
           setPreview(null);
-          setPreviewError(t("conflicts.preview_error", { error: String(e) }));
+          setPreviewError(tRef.current("conflicts.preview_error", { error: String(e) }));
         }
       })
       .finally(() => {
@@ -83,7 +97,7 @@ export function ConflictResolverModal({
     return () => {
       cancelled = true;
     };
-  }, [selectedId, t]);
+  }, [selectedId]);
 
   const handleResolve = async (choice: "keep_local" | "keep_drive" | "keep_both") => {
     if (!selectedId) return;
@@ -183,8 +197,9 @@ export function ConflictResolverModal({
                     <button
                       type="button"
                       key={c.id}
+                      disabled={resolving}
                       onClick={() => setSelectedId(c.id)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-medium shrink-0 cursor-pointer transition ${
+                      className={`px-3 py-1.5 rounded-xl text-xs font-medium shrink-0 cursor-pointer disabled:opacity-50 transition ${
                         selectedId === c.id
                           ? "bg-[#007AFF] text-white"
                           : "bg-black/[0.05] dark:bg-white/[0.08]"

@@ -387,8 +387,15 @@ where
     }
 
     let download_url = info.download_url.ok_or(UpdateError::NoCompatibleAsset)?;
-    let asset_name = info
+    let raw_asset_name = info
         .asset_name
+        .unwrap_or_else(|| format!("GNUSync_{}_amd64.AppImage", info.latest_version));
+    // Sanitizar nombre de archivo para evitar path traversal desde la respuesta de GitHub
+    let asset_name = Path::new(&raw_asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains('/') && !n.contains('\\'))
+        .map(str::to_string)
         .unwrap_or_else(|| format!("GNUSync_{}_amd64.AppImage", info.latest_version));
     let expected_size = info.asset_size.unwrap_or(0);
 

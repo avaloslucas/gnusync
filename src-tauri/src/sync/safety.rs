@@ -266,10 +266,6 @@ impl FilterEngine {
         }
     }
 
-    pub fn matching_rule(&self, rel_path: &Path) -> Option<FilterRule> {
-        self.matching_rule_entry(rel_path, true)
-    }
-
     pub fn matching_rule_entry(&self, rel_path: &Path, is_dir: bool) -> Option<FilterRule> {
         let s = rel_path.to_string_lossy();
         #[cfg(unix)]
@@ -673,7 +669,7 @@ pub fn compute_rclone_max_delete(
             }
             let count_from_pct =
                 ((known_files as f64 * settings.max_delete_percent as f64) / 100.0).ceil() as u64;
-            let limit = if known_files <= settings.max_delete_count {
+            let limit = if known_files <= 5 {
                 settings.max_delete_count
             } else {
                 settings.max_delete_count.min(count_from_pct.max(1))
@@ -864,7 +860,8 @@ pub fn resolve_exdev_safe_backup_dir(
     pair: &SyncPair,
 ) -> Result<Option<PathBuf>, std::io::Error> {
     let local_root = Path::new(&pair.local_path);
-    let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let ts = format!("{}-{}", Utc::now().format("%Y%m%d-%H%M%S"), &unique[..6]);
     let local_dev = fs::metadata(local_root).map(|m| m.dev()).ok();
 
     let home_trash_base = paths.data_dir.join("trash").join(&pair.id);
@@ -1179,9 +1176,10 @@ fn move_to_recovery_trash(
     let backup_root = match resolve_exdev_safe_backup_dir(paths, pair).map_err(|e| e.to_string())? {
         Some(dir) => dir,
         None => {
+            let unique = uuid::Uuid::new_v4().simple().to_string();
             let fallback = paths
                 .home_trash_dir(&pair.id)
-                .join(Utc::now().format("%Y%m%d-%H%M%S").to_string());
+                .join(format!("{}-{}", Utc::now().format("%Y%m%d-%H%M%S"), &unique[..6]));
             fs::create_dir_all(&fallback).map_err(|e| e.to_string())?;
             fallback
         }

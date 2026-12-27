@@ -303,21 +303,8 @@ export const Sidebar = memo(function Sidebar({
             </span>
           </button>
         )}
-        <button
-          type="button"
-          onClick={hasCriticalStatus ? onStatusClick : undefined}
-          disabled={!hasCriticalStatus}
-          title={
-            snapshot.context_paused_reason ??
-            (hasCriticalStatus ? t("sidebar.status_click_hint") : undefined)
-          }
-          className={`w-full flex items-center gap-2 px-1.5 py-1 rounded-lg text-xs text-left transition ${
-            hasCriticalStatus
-              ? "hover:bg-black/[0.05] dark:hover:bg-white/[0.07] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
-              : "cursor-default"
-          }`}
-        >
-          {snapshot.auth_expired ? (
+        {(() => {
+          const statusBody = snapshot.auth_expired ? (
             <>
               <AlertTriangle className="w-3.5 h-3.5 text-red-500 shrink-0" />
               <span className="font-medium text-red-600 dark:text-red-400 truncate">
@@ -384,8 +371,29 @@ export const Sidebar = memo(function Sidebar({
                 {t("sidebar.status_up_to_date")}
               </span>
             </>
-          )}
-        </button>
+          );
+
+          if (hasCriticalStatus) {
+            return (
+              <button
+                type="button"
+                onClick={onStatusClick}
+                title={snapshot.context_paused_reason ?? t("sidebar.status_click_hint")}
+                className="w-full flex items-center gap-2 px-1.5 py-1 rounded-lg text-xs text-left transition hover:bg-black/[0.05] dark:hover:bg-white/[0.07] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
+              >
+                {statusBody}
+              </button>
+            );
+          }
+          return (
+            <div
+              title={snapshot.context_paused_reason ?? undefined}
+              className="w-full flex items-center gap-2 px-1.5 py-1 rounded-lg text-xs text-left cursor-default"
+            >
+              {statusBody}
+            </div>
+          );
+        })()}
 
         <div className="flex items-center gap-1.5 relative">
           <button
@@ -500,6 +508,7 @@ function NavButton({
     <button
       type="button"
       onClick={onClick}
+      aria-current={active ? "page" : undefined}
       className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-[0.8125rem] font-medium transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF] ${
         active
           ? "bg-[#007AFF] text-white shadow-sm"

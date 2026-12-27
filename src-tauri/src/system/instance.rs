@@ -178,21 +178,23 @@ fn primary_runtime_icon_path() -> Option<PathBuf> {
 }
 
 fn refresh_local_desktop_caches(apps_dir: &Path) {
-    let _ = std::process::Command::new("update-desktop-database")
-        .arg(apps_dir)
+    let mut udb = std::process::Command::new("update-desktop-database");
+    udb.arg(apps_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    clean_appimage_env_std(&mut udb);
+    let _ = udb.status();
     if let Some(hicolor_dir) = dirs::data_dir().map(|d| d.join("icons").join("hicolor")) {
         if hicolor_dir.is_dir() {
-            let _ = std::process::Command::new("gtk-update-icon-cache")
-                .args(["-q", "-t"])
+            let mut ic = std::process::Command::new("gtk-update-icon-cache");
+            ic.args(["-q", "-t"])
                 .arg(&hicolor_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                .stderr(Stdio::null());
+            clean_appimage_env_std(&mut ic);
+            let _ = ic.status();
         }
     }
 }

@@ -51,13 +51,24 @@ export function useGNUSync() {
     (kind: "info" | "success" | "warn" | "error", text: string) => {
       const id = nextToastId.current++;
       setToasts((prev) => {
-        const deduped = prev.filter((t) => t.text !== text);
-        return [...deduped.slice(-2), { id, kind, text }];
+        const deduped = prev.filter((item) => item.text !== text);
+        const kept = deduped.slice(-2);
+        const keptIds = new Set(kept.map((item) => item.id));
+        for (const old of prev) {
+          if (!keptIds.has(old.id)) {
+            const timer = toastTimersRef.current.get(old.id);
+            if (timer !== undefined) {
+              window.clearTimeout(timer);
+              toastTimersRef.current.delete(old.id);
+            }
+          }
+        }
+        return [...kept, { id, kind, text }];
       });
       const ms = kind === "error" ? 9000 : 5000;
       const timer = window.setTimeout(() => {
         toastTimersRef.current.delete(id);
-        setToasts((prev) => prev.filter((t) => t.id !== id));
+        setToasts((prev) => prev.filter((item) => item.id !== id));
       }, ms);
       toastTimersRef.current.set(id, timer);
     },

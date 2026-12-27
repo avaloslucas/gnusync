@@ -305,14 +305,21 @@ async fn connect_google_drive(
         connected_at: Utc::now().to_rfc3339(),
     };
 
-    {
-        let mut cfg = state.coordinator.config.write().await;
+    let account_switched = {
+        let cfg = state.coordinator.config.read().await;
         let prev_email = cfg.account.as_ref().and_then(|a| a.email.clone());
-        let account_switched = match (prev_email.as_deref(), new_email.as_deref()) {
+        match (prev_email.as_deref(), new_email.as_deref()) {
             (Some(old), Some(new)) => !old.eq_ignore_ascii_case(new),
             (None, Some(_)) => !cfg.pairs.is_empty(),
             _ => false,
-        };
+        }
+    };
+    if account_switched {
+        state.coordinator.on_account_switched().await;
+    }
+
+    {
+        let mut cfg = state.coordinator.config.write().await;
         if account_switched {
             // Proteger datos locales: limpiar workdirs bisync viejos y pausar pares heredados
             for p in cfg.pairs.iter_mut() {
@@ -426,14 +433,21 @@ async fn import_existing_rclone_remote(
         connected_at: Utc::now().to_rfc3339(),
     };
 
-    {
-        let mut cfg = state.coordinator.config.write().await;
+    let account_switched = {
+        let cfg = state.coordinator.config.read().await;
         let prev_email = cfg.account.as_ref().and_then(|a| a.email.clone());
-        let account_switched = match (prev_email.as_deref(), new_email.as_deref()) {
+        match (prev_email.as_deref(), new_email.as_deref()) {
             (Some(old), Some(new)) => !old.eq_ignore_ascii_case(new),
             (None, Some(_)) => !cfg.pairs.is_empty(),
             _ => false,
-        };
+        }
+    };
+    if account_switched {
+        state.coordinator.on_account_switched().await;
+    }
+
+    {
+        let mut cfg = state.coordinator.config.write().await;
         if account_switched {
             for p in cfg.pairs.iter_mut() {
                 let _ = std::fs::remove_dir_all(state.coordinator.paths.bisync_workdir(&p.id));
@@ -797,13 +811,16 @@ async fn preview_conflict(
     state: State<'_, AppState>,
     conflict_id: String,
 ) -> Result<ConflictPreview, String> {
-    let rec = state
-        .coordinator
-        .db
-        .get_conflict(&conflict_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Conflicto no encontrado".to_string())?;
-    Ok(build_conflict_preview(rec))
+    let db = state.coordinator.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let rec = db
+            .get_conflict(&conflict_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Conflicto no encontrado".to_string())?;
+        Ok(build_conflict_preview(rec))
+    })
+    .await
+    .map_err(|e| format!("Error generando vista previa del conflicto: {e}"))?
 }
 
 #[tauri::command]
@@ -812,12 +829,16 @@ async fn resolve_conflict(
     conflict_id: String,
     choice: ConflictResolutionChoice,
 ) -> Result<(), String> {
-    let rec = state
-        .coordinator
-        .db
-        .get_conflict(&conflict_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Conflicto no encontrado".to_string())?;
+    let db_get = state.coordinator.db.clone();
+    let rec = tokio::task::spawn_blocking(move || {
+        db_get
+            .get_conflict(&conflict_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Conflicto no encontrado".to_string())
+    })
+    .await
+    .map_err(|e| format!("Error cargando conflicto: {e}"))??;
+
     let pair = {
         let cfg = state.coordinator.config.read().await;
         cfg.pairs
@@ -827,13 +848,14 @@ async fn resolve_conflict(
             .ok_or_else(|| "Carpeta vinculada no encontrada".to_string())?
     };
 
-    resolve_conflict_on_disk(
-        &state.coordinator.paths,
-        &state.coordinator.db,
-        &pair,
-        &rec,
-        choice,
-    )?;
+    let paths = state.coordinator.paths.clone();
+    let db = state.coordinator.db.clone();
+    let pair_for_io = pair.clone();
+    tokio::task::spawn_blocking(move || {
+        resolve_conflict_on_disk(&paths, &db, &pair_for_io, &rec, choice)
+    })
+    .await
+    .map_err(|e| format!("Error resolviendo conflicto: {e}"))??;
 
     state.coordinator.emit_snapshot().await;
     state.coordinator.trigger_pair_sync(pair.id, false).await;
@@ -842,11 +864,10 @@ async fn resolve_conflict(
 
 #[tauri::command]
 async fn list_trash(state: State<'_, AppState>) -> Result<Vec<TrashItem>, String> {
-    state
-        .coordinator
-        .db
-        .list_trash_items(200)
-        .map_err(|e| e.to_string())
+    let db = state.coordinator.db.clone();
+    tokio::task::spawn_blocking(move || db.list_trash_items(200).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("Error listando papelera: {e}"))?
 }
 
 #[tauri::command]
@@ -854,14 +875,17 @@ async fn restore_from_trash(
     state: State<'_, AppState>,
     trash_id: String,
 ) -> Result<String, String> {
-    let item = state
-        .coordinator
-        .db
-        .get_trash_item(&trash_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Elemento no encontrado en Papelera de Recuperación".to_string())?;
-    let restored = restore_trash_item(&state.coordinator.db, &item)?;
-    Ok(restored.to_string_lossy().to_string())
+    let db = state.coordinator.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let item = db
+            .get_trash_item(&trash_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Elemento no encontrado en Papelera de Recuperación".to_string())?;
+        let restored = restore_trash_item(&db, &item)?;
+        Ok(restored.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Error restaurando archivo de la papelera: {e}"))?
 }
 
 #[tauri::command]

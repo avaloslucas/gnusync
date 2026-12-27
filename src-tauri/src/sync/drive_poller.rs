@@ -35,16 +35,6 @@ impl DriveFolderHierarchyCache {
         self.folders.remove(id);
     }
 
-    pub fn rebuild_path_index(&mut self) {
-        self.path_to_id.clear();
-        let ids: Vec<String> = self.folders.keys().cloned().collect();
-        for id in ids {
-            if let Some(full_path) = self.resolve_path_for_folder(&id) {
-                self.path_to_id.insert(full_path, id);
-            }
-        }
-    }
-
     /// Reconstruye `path_to_id` conservando únicamente las rutas necesarias para `pairs`
     /// (evita almacenar hasta 15.000 paths completos en RAM).
     pub fn rebuild_path_index_for_pairs(&mut self, pairs: &[SyncPair]) {
@@ -75,10 +65,12 @@ impl DriveFolderHierarchyCache {
         let mut parts: Vec<&str> = Vec::new();
         let mut cur: &str = folder_id;
         let mut guard = 0usize;
+        let mut reached_root = false;
 
         while guard < 64 {
             guard += 1;
             if self.root_id.as_deref() == Some(cur) {
+                reached_root = true;
                 break;
             }
             let Some((name, parent)) = self.folders.get(cur) else {
@@ -91,7 +83,7 @@ impl DriveFolderHierarchyCache {
             }
         }
 
-        if parts.is_empty() {
+        if parts.is_empty() || (self.root_id.is_some() && !reached_root) {
             return None;
         }
         parts.reverse();
@@ -502,7 +494,8 @@ mod tests {
         cache.upsert_folder("f_proj".into(), "Proyectos".into(), Some("f_docs".into()));
         cache.upsert_folder("f_deep".into(), "2026".into(), Some("f_proj".into()));
         cache.upsert_folder("f_other".into(), "Musica".into(), Some("root_id".into()));
-        cache.rebuild_path_index();
+        // Carpeta compartida/huérfana fuera de Mi Unidad con el mismo nombre no debe secuestrar el índice
+        cache.upsert_folder("f_shared_music".into(), "Musica".into(), Some("external_parent".into()));
 
         let p1 = SyncPair::new(
             "Proyectos".into(),
@@ -520,6 +513,10 @@ mod tests {
             false,
             vec![],
         );
+        let pairs = vec![p1.clone(), p2.clone()];
+        cache.rebuild_path_index_for_pairs(&pairs);
+        assert_eq!(cache.resolve_path_for_folder("f_shared_music"), None);
+        assert_eq!(cache.path_to_id.get("Musica").map(String::as_str), Some("f_other"));
 
         // Un archivo modificado dentro de Documentos/Proyectos/2026 (f_deep) debe matchear SOLO a p1
         let matched =

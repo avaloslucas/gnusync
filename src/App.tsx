@@ -50,6 +50,8 @@ function ViewFallback() {
 
 export default function App() {
   const { t, setLangLocal } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const {
     bootstrap,
     bootstrapError,
@@ -67,6 +69,8 @@ export default function App() {
   } = useGNUSync();
 
   const [activeTab, setActiveTab] = useState<NavTab>("folders");
+  const activeTabRef = useRef<NavTab>(activeTab);
+  activeTabRef.current = activeTab;
   const [showAddFolder, setShowAddFolder] = useState(false);
   const [showOAuthModal, setShowOAuthModal] = useState(false);
   const [showConflictsModal, setShowConflictsModal] = useState(false);
@@ -82,25 +86,21 @@ export default function App() {
     settingsDirtyRef.current = dirty;
   }, []);
 
-  const handleSelectTab = useCallback(
-    (nextTab: NavTab) => {
-      setActiveTab((prev) => {
-        if (prev === nextTab) return prev;
-        if (
-          prev === "settings" &&
-          settingsDirtyRef.current &&
-          !window.confirm(t("app.unsaved_settings_confirm"))
-        ) {
-          return prev;
-        }
-        if (prev === "settings") {
-          settingsDirtyRef.current = false;
-        }
-        return nextTab;
-      });
-    },
-    [t]
-  );
+  const handleSelectTab = useCallback((nextTab: NavTab) => {
+    const prev = activeTabRef.current;
+    if (prev === nextTab) return;
+    if (
+      prev === "settings" &&
+      settingsDirtyRef.current &&
+      !window.confirm(tRef.current("app.unsaved_settings_confirm"))
+    ) {
+      return;
+    }
+    if (prev === "settings") {
+      settingsDirtyRef.current = false;
+    }
+    setActiveTab(nextTab);
+  }, []);
 
   const handleChangeLanguage = useCallback(
     async (nextLang: AppLanguage) => {
@@ -112,10 +112,10 @@ export default function App() {
       } catch (e) {
         setLangLocal(prevLang);
         patchLocalSettings({ language: prevLang });
-        showToast("error", t("settings.language_error", { error: String(e) }));
+        showToast("error", tRef.current("settings.language_error", { error: String(e) }));
       }
     },
-    [bootstrap?.config.settings.language, patchLocalSettings, setLangLocal, showToast, t]
+    [bootstrap?.config.settings.language, patchLocalSettings, setLangLocal, showToast]
   );
 
   const checkForUpdates = useCallback(
@@ -131,17 +131,20 @@ export default function App() {
             setShowUpdateModal(true);
           }
         } else if (!silent) {
-          showToast("success", t("app.update_latest_installed", { version: info.current_version }));
+          showToast(
+            "success",
+            tRef.current("app.update_latest_installed", { version: info.current_version })
+          );
         }
       } catch (e) {
         if (!silent) {
-          showToast("error", t("app.update_check_error", { error: String(e) }));
+          showToast("error", tRef.current("app.update_check_error", { error: String(e) }));
         }
       } finally {
         setCheckingUpdates(false);
       }
     },
-    [showToast, t]
+    [showToast]
   );
 
   // Chequeo automático en segundo plano al abrir la app (3 s) y cada 6 horas si sigue abierta en tray
@@ -276,6 +279,27 @@ export default function App() {
     }
   }, [snapshot, handleSelectTab]);
 
+  const activeApproval = activeApprovalPairId
+    ? snapshot?.pair_states[activeApprovalPairId]?.pending_approval ?? null
+    : null;
+
+  // Limpiar ID retenido si el bloqueo de seguridad se resolvió externamente (tray / D-Bus)
+  useEffect(() => {
+    if (activeApprovalPairId && !activeApproval) {
+      setActiveApprovalPairId(null);
+    }
+  }, [activeApprovalPairId, activeApproval]);
+
+  const handleDisconnected = useCallback(() => {
+    settingsDirtyRef.current = false;
+    setActiveTab("folders");
+    setShowAddFolder(false);
+    setShowOAuthModal(false);
+    setShowConflictsModal(false);
+    setActiveApprovalPairId(null);
+    refreshBootstrap(true);
+  }, [refreshBootstrap]);
+
   if (loading) {
     return (
       <>
@@ -315,11 +339,6 @@ export default function App() {
   }
 
   const { secrets_info, integration, existing_rclone_remotes, gcloud } = bootstrap;
-
-  // Derivado en vivo desde snapshot para reflejar actualizaciones anti-TOCTOU al instante
-  const activeApproval = activeApprovalPairId
-    ? snapshot.pair_states[activeApprovalPairId]?.pending_approval ?? null
-    : null;
 
   // Pantalla de Onboarding si no hay cuenta Google Drive conectada
   if (!config.account) {
@@ -464,7 +483,7 @@ export default function App() {
                 onPatchLocalSettings={patchLocalSettings}
                 onChangeLanguage={handleChangeLanguage}
                 onOpenOAuthUpgrade={handleOpenOAuthModal}
-                onDisconnected={() => refreshBootstrap(true)}
+                onDisconnected={handleDisconnected}
                 updateInfo={updateInfo}
                 checkingUpdates={checkingUpdates}
                 onCheckUpdates={() => checkForUpdates(false)}

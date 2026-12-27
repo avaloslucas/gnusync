@@ -53,6 +53,13 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dirReqSeqRef = useRef(0);
+  const previewReqSeqRef = useRef(0);
+
+  const invalidatePreview = () => {
+    previewReqSeqRef.current += 1;
+    setPreview(null);
+    setLoadingPreview(false);
+  };
 
   const loadRemoteDirs = async (path: string) => {
     const seq = ++dirReqSeqRef.current;
@@ -90,6 +97,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
       });
       if (selected && typeof selected === "string") {
         setLocalPath(selected);
+        invalidatePreview();
         const base = selected.split("/").filter(Boolean).pop() ?? t("common.folder_fallback");
         setName(base);
       }
@@ -107,6 +115,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
       await invoke("create_drive_folder", { remotePath: target });
       setNewFolderName("");
       setRemotePath(target);
+      invalidatePreview();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -121,22 +130,28 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
       .filter(Boolean);
 
   const handleRunPreview = async () => {
+    const seq = ++previewReqSeqRef.current;
     setLoadingPreview(true);
     setError(null);
     try {
       const summary = await invoke<PreSyncSummary>("preview_new_pair", {
         name: name.trim() || t("common.folder_fallback"),
-        localPath,
+        localPath: localPath.trim(),
         remotePath,
         mode,
         protectDeletes,
         excludes: parsedExcludes(),
       });
+      if (seq !== previewReqSeqRef.current) return;
       setPreview(summary);
     } catch (e) {
-      setError(t("add_folder.preview_error", { error: String(e) }));
+      if (seq === previewReqSeqRef.current) {
+        setError(t("add_folder.preview_error", { error: String(e) }));
+      }
     } finally {
-      setLoadingPreview(false);
+      if (seq === previewReqSeqRef.current) {
+        setLoadingPreview(false);
+      }
     }
   };
 
@@ -147,7 +162,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
     try {
       await invoke("add_sync_pair", {
         name: displayName,
-        localPath,
+        localPath: localPath.trim(),
         remotePath,
         mode,
         protectDeletes,
@@ -223,7 +238,10 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
               <div className="flex gap-2">
                 <input
                   value={localPath}
-                  onChange={(e) => setLocalPath(e.target.value)}
+                  onChange={(e) => {
+                    setLocalPath(e.target.value);
+                    invalidatePreview();
+                  }}
                   placeholder={t("add_folder.local_placeholder")}
                   className="icloud-input font-mono text-xs"
                 />
@@ -265,7 +283,10 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
             <div className="flex items-center gap-1 text-xs flex-wrap bg-black/[0.03] dark:bg-white/[0.05] px-3 py-2 rounded-xl">
               <button
                 type="button"
-                onClick={() => setRemotePath("")}
+                onClick={() => {
+                  setRemotePath("");
+                  invalidatePreview();
+                }}
                 className="font-medium text-[#007AFF] hover:underline cursor-pointer"
               >
                 {t("add_folder.my_drive")}
@@ -277,7 +298,10 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                     <ChevronRight className="w-3 h-3 opacity-50" />
                     <button
                       type="button"
-                      onClick={() => setRemotePath(sub)}
+                      onClick={() => {
+                        setRemotePath(sub);
+                        invalidatePreview();
+                      }}
                       className="font-medium hover:underline cursor-pointer"
                     >
                       {seg}
@@ -302,7 +326,10 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                   <button
                     type="button"
                     key={dir.path}
-                    onClick={() => setRemotePath(dir.path)}
+                    onClick={() => {
+                      setRemotePath(dir.path);
+                      invalidatePreview();
+                    }}
                     className="w-full flex items-center justify-between px-3.5 py-2.5 text-left text-xs hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition cursor-pointer"
                   >
                     <span className="flex items-center gap-2.5 font-medium">
@@ -379,7 +406,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                     key={m}
                     onClick={() => {
                       setMode(m);
-                      setPreview(null);
+                      invalidatePreview();
                     }}
                     className={`p-3 rounded-xl border text-left transition cursor-pointer ${
                       mode === m
@@ -405,7 +432,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 checked={protectDeletes}
                 onChange={(e) => {
                   setProtectDeletes(e.target.checked);
-                  setPreview(null);
+                  invalidatePreview();
                 }}
                 className="mt-0.5 rounded accent-emerald-600"
               />
@@ -429,7 +456,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 value={excludesText}
                 onChange={(e) => {
                   setExcludesText(e.target.value);
-                  setPreview(null);
+                  invalidatePreview();
                 }}
                 placeholder="*.log&#10;cache/**"
                 className="icloud-input font-mono text-xs"
@@ -445,9 +472,9 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 </span>
                 <button
                   type="button"
-                  disabled={loadingPreview}
+                  disabled={loadingPreview || saving}
                   onClick={handleRunPreview}
-                  className="text-xs font-medium text-[#007AFF] hover:underline cursor-pointer"
+                  className="text-xs font-medium text-[#007AFF] hover:underline cursor-pointer disabled:opacity-45"
                 >
                   {loadingPreview
                     ? t("add_folder.preview_analyzing")
@@ -505,7 +532,12 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
             </div>
 
             <div className="flex justify-between pt-2">
-              <button type="button" onClick={() => goToStep(2)} className="icloud-btn-secondary">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => goToStep(2)}
+                className="icloud-btn-secondary"
+              >
                 {t("common.back")}
               </button>
               <button

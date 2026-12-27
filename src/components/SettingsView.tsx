@@ -327,6 +327,7 @@ export function SettingsView({
   useEffect(() => {
     if (!isDirty || saving) return;
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         handleSaveRef.current();

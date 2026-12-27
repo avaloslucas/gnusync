@@ -475,8 +475,18 @@ pub fn is_temp_editor_file(path: &Path) -> bool {
 }
 
 fn is_inotify_limit_error(err: &notify::Error) -> bool {
-    let msg = err.to_string().to_lowercase();
-    msg.contains("no space left") || msg.contains("enospc") || msg.contains("watch") || msg.contains("overflow")
+    match &err.kind {
+        notify::ErrorKind::MaxFilesWatch => true,
+        notify::ErrorKind::Io(io_err) => io_err.raw_os_error() == Some(libc::ENOSPC),
+        notify::ErrorKind::Generic(m) => {
+            let l = m.to_lowercase();
+            l.contains("no space left")
+                || l.contains("enospc")
+                || l.contains("overflow")
+                || l.contains("max_user_watches")
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ export interface GlobalSettings {
   global_excludes: string[];
 }
 
-export interface AppConfig {
+interface AppConfig {
   account: AccountConfig | null;
   pairs: SyncPair[];
   settings: GlobalSettings;
@@ -134,7 +134,7 @@ export interface PendingSafetyApproval {
   created_at: string;
 }
 
-export type ErrorCode =
+type ErrorCode =
   | "auth_expired"
   | "rate_limited"
   | "drive_quota_exceeded"
@@ -468,6 +468,7 @@ export function formatCountdown(
 ): string | null {
   if (!isoUntil) return null;
   const target = new Date(isoUntil).getTime();
+  if (Number.isNaN(target)) return null;
   const diffMin = Math.max(1, Math.ceil((target - Date.now()) / 60000));
   const prefix = lang === "en" ? "resumes in" : "reanuda en";
   if (diffMin < 60) return `${prefix} ${diffMin} min`;

@@ -20,19 +20,17 @@ function readInitialLanguage(): AppLanguage {
   return "es";
 }
 
-export function translate(
+function translate(
   lang: AppLanguage,
   key: TranslationKey,
   vars?: Record<string, string | number>
 ): string {
   const dict = DICTIONARIES[lang] ?? es;
-  let text = dict[key] ?? es[key] ?? key;
-  if (vars) {
-    for (const [k, v] of Object.entries(vars)) {
-      text = text.replaceAll(`{${k}}`, String(v));
-    }
-  }
-  return text;
+  const template = dict[key] ?? es[key] ?? key;
+  if (!vars) return template;
+  return template.replace(/\{(\w+)\}/g, (match, k) =>
+    Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : match
+  );
 }
 
 interface I18nContextValue {

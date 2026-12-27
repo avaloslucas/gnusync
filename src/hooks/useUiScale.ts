@@ -43,6 +43,8 @@ export function applyInitialUiScale(): void {
 
 export function useUiScale(persistedScale?: number) {
   const [scale, setScaleState] = useState<number>(() => readStoredScale());
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
   const [hudVisible, setHudVisible] = useState(false);
 
   const hudTimerRef = useRef<number | null>(null);
@@ -70,18 +72,18 @@ export function useUiScale(persistedScale?: number) {
 
   const updateScale = useCallback(
     (updater: number | ((prev: number) => number), announce = true) => {
-      setScaleState((prev) => {
-        const rawNext = typeof updater === "function" ? updater(prev) : updater;
-        const next = clampUiScale(rawNext);
-        applyScaleToDom(next);
-        if (next !== prev) {
-          persistScaleToBackend(next);
-        }
-        if (announce) {
-          showHud();
-        }
-        return next;
-      });
+      const prev = scaleRef.current;
+      const rawNext = typeof updater === "function" ? updater(prev) : updater;
+      const next = clampUiScale(rawNext);
+      scaleRef.current = next;
+      setScaleState(next);
+      applyScaleToDom(next);
+      if (next !== prev) {
+        persistScaleToBackend(next);
+      }
+      if (announce) {
+        showHud();
+      }
     },
     [persistScaleToBackend, showHud]
   );
@@ -104,6 +106,7 @@ export function useUiScale(persistedScale?: number) {
     const clamped = clampUiScale(persistedScale);
     if (!syncedFromBackendRef.current) {
       syncedFromBackendRef.current = true;
+      scaleRef.current = clamped;
       setScaleState(clamped);
       applyScaleToDom(clamped);
     }
@@ -115,17 +118,10 @@ export function useUiScale(persistedScale?: number) {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
 
       const isZoomIn =
-        e.key === "+" ||
-        e.key === "=" ||
-        e.code === "Equal" ||
-        e.code === "NumpadAdd";
+        e.key === "+" || e.key === "=" || e.code === "NumpadAdd";
       const isZoomOut =
-        e.key === "-" ||
-        e.key === "_" ||
-        e.code === "Minus" ||
-        e.code === "NumpadSubtract";
-      const isReset =
-        e.key === "0" || e.code === "Digit0" || e.code === "Numpad0";
+        e.key === "-" || e.key === "_" || e.code === "NumpadSubtract";
+      const isReset = e.key === "0" || e.code === "Numpad0";
 
       if (isZoomIn) {
         e.preventDefault();

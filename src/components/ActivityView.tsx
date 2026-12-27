@@ -40,6 +40,9 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
     return () => window.clearTimeout(t);
   }, [query]);
 
+  const historyQuery = subTab === "history" ? debouncedQuery : "";
+  const historyFilter = subTab === "history" ? filter : "all";
+
   const loadData = useCallback(async () => {
     const seq = ++reqSeqRef.current;
     setRefreshing(true);
@@ -47,8 +50,8 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
       if (subTab === "history") {
         const list = await invoke<ActivityEntry[]>("list_activity", {
           limit: 150,
-          actionFilter: filter === "all" ? null : filter,
-          query: debouncedQuery || null,
+          actionFilter: historyFilter === "all" ? null : historyFilter,
+          query: historyQuery || null,
         });
         if (seq !== reqSeqRef.current) return;
         setActivity(list);
@@ -68,7 +71,7 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
         setRefreshing(false);
       }
     }
-  }, [subTab, filter, debouncedQuery, showToast]);
+  }, [subTab, historyFilter, historyQuery, showToast]);
 
   // Un solo efecto evita disparar 2 IPC `list_activity` en paralelo al montar o cambiar filtros
   const liveRefreshSignal = subTab === "history" ? refreshKey : undefined;
@@ -164,6 +167,11 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={
+              subTab === "history"
+                ? t("activity.search_history")
+                : t("activity.search_trash")
+            }
+            aria-label={
               subTab === "history"
                 ? t("activity.search_history")
                 : t("activity.search_trash")

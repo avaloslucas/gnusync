@@ -494,6 +494,9 @@ async fn execute_streaming_rclone<F>(
 where
     F: FnMut(RcloneLogEvent),
 {
+    if *cancel_rx.borrow() {
+        return Err(RcloneError::Cancelled);
+    }
     let mut cmd = build_rclone_command(paths, secrets, args)?;
     // Los logs NDJSON de rclone van por stderr; redirigir stdout a /dev/null evita
     // cualquier deadlock si rclone escribiera >64KB en stdout sin consumidor.
@@ -516,6 +519,7 @@ where
 
     loop {
         tokio::select! {
+            biased;
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
                     graceful_terminate_child(&mut child).await;

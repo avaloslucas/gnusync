@@ -886,16 +886,15 @@ fn parse_oauth_callback_query(target: &str, expected_state: &str) -> Result<Stri
 
 /// Detecta si `gcloud` CLI está instalado y autenticado para ofrecer creación automática de proyecto + Drive API.
 pub async fn detect_gcloud_status() -> GcloudStatus {
-    let Ok(out) = Command::new("gcloud")
-        .args([
-            "auth",
-            "list",
-            "--filter=status:ACTIVE",
-            "--format=value(account)",
-        ])
-        .output()
-        .await
-    else {
+    let mut cmd = Command::new("gcloud");
+    cmd.args([
+        "auth",
+        "list",
+        "--filter=status:ACTIVE",
+        "--format=value(account)",
+    ]);
+    clean_appimage_env_tokio(&mut cmd);
+    let Ok(out) = cmd.output().await else {
         return GcloudStatus {
             installed: false,
             authenticated_account: None,
@@ -927,8 +926,10 @@ pub async fn setup_gcloud_project_and_drive_api() -> Result<String, String> {
     let suffix: u32 = rand::random::<u32>() % 900_000 + 100_000;
     let project_id = format!("gnusync-drive-{suffix}");
 
-    let create = Command::new("gcloud")
-        .args(["projects", "create", &project_id, "--name=GNUSync Drive"])
+    let mut create_cmd = Command::new("gcloud");
+    create_cmd.args(["projects", "create", &project_id, "--name=GNUSync Drive"]);
+    clean_appimage_env_tokio(&mut create_cmd);
+    let create = create_cmd
         .output()
         .await
         .map_err(|e| format!("Error ejecutando gcloud: {e}"))?;
@@ -940,14 +941,16 @@ pub async fn setup_gcloud_project_and_drive_api() -> Result<String, String> {
         ));
     }
 
-    let enable = Command::new("gcloud")
-        .args([
-            "services",
-            "enable",
-            "drive.googleapis.com",
-            "--project",
-            &project_id,
-        ])
+    let mut enable_cmd = Command::new("gcloud");
+    enable_cmd.args([
+        "services",
+        "enable",
+        "drive.googleapis.com",
+        "--project",
+        &project_id,
+    ]);
+    clean_appimage_env_tokio(&mut enable_cmd);
+    let enable = enable_cmd
         .output()
         .await
         .map_err(|e| format!("Error habilitando Drive API: {e}"))?;

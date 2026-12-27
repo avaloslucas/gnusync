@@ -1,11 +1,11 @@
 use crate::config::AppPaths;
 use crate::rclone::auth::{OAuthTokenCoordinator, REMOTE_NAME};
 use crate::rclone::{build_rclone_command, run_rclone_capture, RcloneError};
-use crate::system::secrets::SecretManager;
+use crate::system::secrets::{sanitize_secrets, SecretManager};
 use crate::system::shared_http_client;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriveQuota {
@@ -565,7 +565,13 @@ pub async fn count_remote_regular_files(
         {
             if let Ok(folder_id_opt) = resolve_drive_folder_id(&token, remote_rel).await {
                 let Some(folder_id) = folder_id_opt else {
-                    return Ok(None);
+                    // Si la subcarpeta vinculada fue eliminada o movida a papelera en Drive,
+                    // reportar 0 archivos para activar el Disyuntor Capa 2 en pares ya inicializados.
+                    return Ok(if remote_rel.trim_matches('/').is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    });
                 };
                 // Sonda directa de 1 archivo regular en la raíz de la carpeta sincronizada
                 let q = format!(
@@ -608,6 +614,14 @@ pub async fn count_remote_regular_files(
         .stdout
         .take()
         .ok_or_else(|| RcloneError::Parse("No se pudo leer stdout de rclone lsf".into()))?;
+    // Drenar stderr en paralelo (máx 16 KiB) para evitar deadlock si rclone emite >64 KiB de errores
+    let stderr_task = child.stderr.take().map(|stderr| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.take(16 * 1024).read_to_end(&mut buf).await;
+            buf
+        })
+    });
     let mut reader = BufReader::new(stdout).lines();
 
     while let Some(line) = reader.next_line().await? {
@@ -615,21 +629,29 @@ pub async fn count_remote_regular_files(
             // Al menos 1 archivo regular encontrado: corte temprano inmediato
             let _ = child.kill().await;
             let _ = child.wait().await;
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
             return Ok(Some(1));
         }
     }
 
-    let output = child.wait_with_output().await?;
-    if output.status.success() {
+    let status = child.wait().await?;
+    let stderr_bytes = match stderr_task {
+        Some(t) => t.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if status.success() {
         return Ok(Some(0));
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
-    if stderr.contains("directory not found") || stderr.contains("not found") {
+    let stderr_raw = String::from_utf8_lossy(&stderr_bytes);
+    let stderr_lower = stderr_raw.to_lowercase();
+    if stderr_lower.contains("directory not found") || stderr_lower.contains("not found") {
         return Ok(None);
     }
     Err(RcloneError::CommandFailed {
-        code: output.status.code(),
-        message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        code: status.code(),
+        message: sanitize_secrets(stderr_raw.trim(), &[]),
     })
 }

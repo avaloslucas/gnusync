@@ -1,6 +1,6 @@
 {
   "name": "gnusync",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "GNUSync — Sincronización de Google Drive en tiempo real estilo iCloud para Linux (.AppImage)",
@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "fetch-rclone": "bash scripts/fetch-rclone.sh",
-    "build:appimage": "bash scripts/build-appimage.sh"
+    "build:appimage": "bash scripts/build-appimage.sh",
+    "build:appimage:fast": "bash scripts/build-appimage.sh --fast",
+    "build:appimage:full": "bash scripts/build-appimage.sh --full"
   },
   "dependencies": {
     "@tauri-apps/api": "~2.12.0",

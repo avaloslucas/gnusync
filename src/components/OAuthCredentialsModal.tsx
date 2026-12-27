@@ -49,10 +49,18 @@ export function OAuthCredentialsModal({
   const busy = busyMode !== null;
 
   useEffect(() => {
+    let cancelled = false;
     invoke<boolean>("start_downloads_oauth_watcher")
-      .then(setWatching)
+      .then((ok) => {
+        if (cancelled) {
+          invoke("stop_downloads_oauth_watcher").catch(() => {});
+        } else {
+          setWatching(ok);
+        }
+      })
       .catch(() => {});
     return () => {
+      cancelled = true;
       invoke("stop_downloads_oauth_watcher").catch(() => {});
     };
   }, []);

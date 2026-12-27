@@ -67,10 +67,20 @@ export function OnboardingView({
 
   // Activar vigilancia automática de ~/Descargas mientras el asistente está abierto
   useEffect(() => {
+    let cancelled = false;
     invoke<boolean>("start_downloads_oauth_watcher")
-      .then(setWatchingDownloads)
-      .catch(() => setWatchingDownloads(false));
+      .then((ok) => {
+        if (cancelled) {
+          invoke("stop_downloads_oauth_watcher").catch(() => {});
+        } else {
+          setWatchingDownloads(ok);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setWatchingDownloads(false);
+      });
     return () => {
+      cancelled = true;
       invoke("stop_downloads_oauth_watcher").catch(() => {});
     };
   }, []);

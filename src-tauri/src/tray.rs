@@ -478,20 +478,6 @@ pub fn update_tray_from_snapshot<R: Runtime>(app: &AppHandle<R>, snap: &GlobalSy
     let status_changed = inner.last_sig.status_label != status_label;
     let paused_changed = inner.last_sig.is_paused != is_paused;
 
-    // 0. Si cambió el idioma, actualizar todos los textos estáticos in-place
-    if lang_changed {
-        let s = tray_strings(snap.language);
-        let _ = inner.sync_now.set_text(s.sync_now);
-        let _ = inner.pause_submenu.set_text(s.pause_menu);
-        let _ = inner.pause_30.set_text(s.pause_30m);
-        let _ = inner.pause_1h.set_text(s.pause_1h);
-        let _ = inner.pause_tomorrow.set_text(s.pause_tomorrow);
-        let _ = inner.pause_indef.set_text(s.pause_indef);
-        let _ = inner.resume_item.set_text(s.resume_sync);
-        let _ = inner.open_item.set_text(s.open_app);
-        let _ = inner.quit_item.set_text(s.quit_app);
-    }
-
     // 1. Actualizar encabezado de estado in-place (solo ItemsPropertiesUpdated, sin LayoutUpdated)
     if status_changed {
         let _ = inner.status_item.set_text(&status_label);
@@ -535,20 +521,44 @@ pub fn update_tray_from_snapshot<R: Runtime>(app: &AppHandle<R>, snap: &GlobalSy
         }
     }
 
-    // 3. Alternar estado habilitado de Pausar / Reanudar in-place (sin LayoutUpdated ni cambio de IDs)
+    // 3. Si cambió el idioma, actualizar todos los textos estáticos in-place.
+    //    En GTK3/muda, `Submenu::set_text` no actualiza el `GtkAccelLabel` dentro de su `GtkBox`,
+    //    así que en Linux reinsertamos el submenú en su misma posición tras actualizar su texto.
+    if lang_changed {
+        let s = tray_strings(snap.language);
+        let _ = inner.sync_now.set_text(s.sync_now);
+        let _ = inner.pause_30.set_text(s.pause_30m);
+        let _ = inner.pause_1h.set_text(s.pause_1h);
+        let _ = inner.pause_tomorrow.set_text(s.pause_tomorrow);
+        let _ = inner.pause_indef.set_text(s.pause_indef);
+        let _ = inner.pause_submenu.set_text(s.pause_menu);
+        #[cfg(target_os = "linux")]
+        {
+            let pause_pos =
+                2 + inner.recent_items.len() + usize::from(!inner.recent_items.is_empty()) + 1;
+            let _ = inner.menu.remove(&inner.pause_submenu);
+            let _ = inner.menu.insert(&inner.pause_submenu, pause_pos);
+            let _ = inner.pause_submenu.set_enabled(!is_paused);
+        }
+        let _ = inner.resume_item.set_text(s.resume_sync);
+        let _ = inner.open_item.set_text(s.open_app);
+        let _ = inner.quit_item.set_text(s.quit_app);
+    }
+
+    // 4. Alternar estado habilitado de Pausar / Reanudar in-place (sin LayoutUpdated ni cambio de IDs)
     if paused_changed {
         let _ = inner.pause_submenu.set_enabled(!is_paused);
         let _ = inner.resume_item.set_enabled(is_paused);
     }
 
-    inner.last_sig = next_sig;
-    drop(inner);
-
+    // 5. Actualizar ícono antes de soltar el lock para evitar carreras con updates concurrentes
     if icon_changed {
         if let Ok(icon) = load_tray_icon(visual) {
             let _ = tray.set_icon(Some(icon));
         }
     }
+
+    inner.last_sig = next_sig;
 }
 
 #[cfg(test)]

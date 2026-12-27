@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
@@ -81,18 +81,37 @@ export function FoldersView({
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [editingPairId, setEditingPairId] = useState<string | null>(null);
   const [excludedModalPairId, setExcludedModalPairId] = useState<string | null>(null);
-  const [busyPairKey, setBusyPairKey] = useState<string | null>(null);
+  const [busyPairCounts, setBusyPairCounts] = useState<Record<string, number>>({});
   const [, setTimeTick] = useState(0);
 
-  const hasSyncedPairs = pairs.some((p) => Boolean(p.last_sync_at || snapshot.pair_meta?.[p.id]?.last_sync_at));
+  const runPairAction = async (pairId: string, fn: () => Promise<void>) => {
+    setBusyPairCounts((prev) => ({ ...prev, [pairId]: (prev[pairId] ?? 0) + 1 }));
+    try {
+      await fn();
+    } finally {
+      setBusyPairCounts((prev) => {
+        const nextCount = (prev[pairId] ?? 1) - 1;
+        if (nextCount <= 0) {
+          const { [pairId]: _removed, ...rest } = prev;
+          return rest;
+        }
+        return { ...prev, [pairId]: nextCount };
+      });
+    }
+  };
 
-  // Refrescar etiquetas de tiempo relativo ("hace X min") cada 30 s solo si hay pares sincronizados Y ventana visible
+  const hasSyncedPairs = pairs.some((p) =>
+    Boolean(p.last_sync_at || snapshot.pair_meta?.[p.id]?.last_sync_at)
+  );
+  const needsClockTick = hasSyncedPairs || Boolean(snapshot.paused_until);
+
+  // Refrescar etiquetas de tiempo relativo y countdown de pausa cada 30 s solo si la ventana es visible
   useEffect(() => {
-    if (!hasSyncedPairs) return;
+    if (!needsClockTick) return;
     let id: number | null = null;
     const start = () => {
       if (id === null) {
-        id = window.setInterval(() => setTimeTick((t) => t + 1), 30000);
+        id = window.setInterval(() => setTimeTick((tick) => tick + 1), 30000);
       }
     };
     const stop = () => {
@@ -105,7 +124,7 @@ export function FoldersView({
       if (document.hidden) {
         stop();
       } else {
-        setTimeTick((t) => t + 1);
+        setTimeTick((tick) => tick + 1);
         start();
       }
     };
@@ -115,72 +134,60 @@ export function FoldersView({
       stop();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [hasSyncedPairs]);
+  }, [needsClockTick]);
 
-  const handleTogglePause = async (pair: SyncPair) => {
-    const key = `pause:${pair.id}`;
-    setBusyPairKey(key);
-    try {
-      await invoke("toggle_pair_pause", { pairId: pair.id, paused: !pair.paused });
-      onRefresh();
-    } catch (e) {
-      showToast("error", String(e));
-    } finally {
-      setBusyPairKey(null);
-    }
-  };
+  const handleTogglePause = (pair: SyncPair) =>
+    runPairAction(pair.id, async () => {
+      try {
+        await invoke("toggle_pair_pause", { pairId: pair.id, paused: !pair.paused });
+        onRefresh();
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    });
 
-  const handleToggleProtectDeletes = async (pair: SyncPair) => {
-    const key = `protect:${pair.id}`;
-    setBusyPairKey(key);
-    try {
-      await invoke("update_sync_pair", {
-        pairId: pair.id,
-        name: pair.name,
-        mode: pair.mode,
-        protectDeletes: !pair.protect_deletes,
-        excludes: pair.excludes,
-      });
-      showToast(
-        "info",
-        !pair.protect_deletes
-          ? t("folders.protect_on_toast", { name: pair.name })
-          : t("folders.protect_off_toast", { name: pair.name })
-      );
-      onRefresh();
-    } catch (e) {
-      showToast("error", String(e));
-    } finally {
-      setBusyPairKey(null);
-    }
-  };
+  const handleToggleProtectDeletes = (pair: SyncPair) =>
+    runPairAction(pair.id, async () => {
+      try {
+        await invoke("update_sync_pair", {
+          pairId: pair.id,
+          name: pair.name,
+          mode: pair.mode,
+          protectDeletes: !pair.protect_deletes,
+          excludes: pair.excludes,
+        });
+        showToast(
+          "info",
+          !pair.protect_deletes
+            ? t("folders.protect_on_toast", { name: pair.name })
+            : t("folders.protect_off_toast", { name: pair.name })
+        );
+        onRefresh();
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    });
 
-  const handleSyncNow = async (pair: SyncPair, forceResync = false) => {
-    const key = `sync:${pair.id}`;
-    setBusyPairKey(key);
-    try {
-      await invoke("sync_pair_now", { pairId: pair.id, forceResync });
-    } catch (e) {
-      showToast("error", String(e));
-    } finally {
-      setBusyPairKey(null);
-    }
-  };
+  const handleSyncNow = (pair: SyncPair, forceResync = false) =>
+    runPairAction(pair.id, async () => {
+      try {
+        await invoke("sync_pair_now", { pairId: pair.id, forceResync });
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    });
 
-  const handleRemove = async (pair: SyncPair) => {
-    const key = `remove:${pair.id}`;
-    setBusyPairKey(key);
-    try {
-      await invoke("remove_sync_pair", { pairId: pair.id });
-      setConfirmRemoveId(null);
-      showToast("info", t("folders.unlinked_toast", { name: pair.name }));
-      onRefresh();
-    } catch (e) {
-      showToast("error", String(e));
-    } finally {
-      setBusyPairKey(null);
-    }
-  };
+  const handleRemove = (pair: SyncPair) =>
+    runPairAction(pair.id, async () => {
+      try {
+        await invoke("remove_sync_pair", { pairId: pair.id });
+        setConfirmRemoveId(null);
+        showToast("info", t("folders.unlinked_toast", { name: pair.name }));
+        onRefresh();
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    });
 
   const handleInspectFile = async (pair: SyncPair) => {
     try {
@@ -344,7 +351,7 @@ export function FoldersView({
                 pair={pair}
                 runtime={rt}
                 isGloballyPaused={isGloballyPaused}
-                isCardBusy={busyPairKey !== null && busyPairKey.endsWith(`:${pair.id}`)}
+                isCardBusy={(busyPairCounts[pair.id] ?? 0) > 0}
                 confirmingRemove={confirmRemoveId === pair.id}
                 inspectExplanation={
                   inspectResult?.pairId === pair.id ? inspectResult.explanation : null
@@ -418,7 +425,7 @@ export function FoldersView({
   );
 }
 
-const PairCard = memo(function PairCard({
+function PairCard({
   pair,
   runtime,
   isGloballyPaused,
@@ -731,7 +738,7 @@ const PairCard = memo(function PairCard({
       )}
     </div>
   );
-});
+}
 
 function PairErrorBanner({
   status,

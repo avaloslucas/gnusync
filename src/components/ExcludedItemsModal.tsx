@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   File as FileIcon,
@@ -26,6 +26,8 @@ export function ExcludedItemsModal({
   onOpenEditExcludes,
 }: ExcludedItemsModalProps) {
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [items, setItems] = useState<ExcludedItemInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -41,7 +43,7 @@ export function ExcludedItemsModal({
         if (!cancelled) setItems(res);
       })
       .catch((e) => {
-        if (!cancelled) setError(t("excluded.load_error", { error: String(e) }));
+        if (!cancelled) setError(tRef.current("excluded.load_error", { error: String(e) }));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -49,7 +51,7 @@ export function ExcludedItemsModal({
     return () => {
       cancelled = true;
     };
-  }, [pair.id, t]);
+  }, [pair.id]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -139,6 +141,7 @@ export function ExcludedItemsModal({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t("excluded.search_placeholder")}
+              aria-label={t("excluded.search_placeholder")}
               className="icloud-input pl-9 pr-8 text-xs"
             />
             {query && (
