@@ -1,33 +1,51 @@
+<div align="center">
+  <img src="assets/banner.svg" alt="GNUSync — Google Drive en tiempo real para Linux" width="100%" />
+
+  <br/><br/>
+
+  [![Español](https://img.shields.io/badge/🇪🇸_Español-Activo-0d9488?style=for-the-badge)](README.md)
+  [![English](https://img.shields.io/badge/🇬🇧_English-Read_in_English-1e293b?style=for-the-badge)](README.en.md)
+  [![Descargar Linux](https://img.shields.io/badge/📦_Descargar_.AppImage-16a34a?style=for-the-badge)](https://github.com/avaloslucas/gnusync/releases/latest)
+
+  <br/>
+  <a href="https://github.com/avaloslucas/gnusync/releases/latest"><img src="https://img.shields.io/github/v/release/avaloslucas/gnusync?style=flat-square&color=0d9488&label=release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/Idioma-Español_&_English-334155?style=flat-square" alt="ES/EN" />
+  <img src="https://img.shields.io/badge/Privacidad-100%25_Local-0f766e?style=flat-square" alt="100% Local" />
+</div>
+
+---
+
 # GNUSync (v0.2.0)
 
-Cliente de escritorio para Linux que ofrece **sincronización de Google Drive en tiempo real al estilo iCloud**, empaquetado como `.AppImage` autocontenido. Construido con **Rust + Tauri v2**, **React + TypeScript + Tailwind CSS** y sidecar oficial de **rclone**.
+**Sincronizá tus carpetas de Google Drive en tiempo real en Linux, igual que iCloud o Google Drive de escritorio.** Viene listo en un único archivo `.AppImage`, en **Español e Inglés**, sin depender de servidores intermediarios ni telemetría.
 
-📦 **Descargar `.AppImage` para Linux:** [Último Release (v0.2.0)](https://github.com/avaloslucas/gnusync/releases/latest)
+## ✨ Novedades de la última versión (v0.2.0)
 
-## Novedades de la última versión (v0.2.0)
+- **Mayor estabilidad y seguridad en el motor de sincronización:** cancelación inmediata y priorizada (`biased` en `tokio::select!`) en `engine.rs`, protección anti *path-traversal* en el actualizador (`updater.rs`) y auditoría integral de seguridad y concurrencia en todo el backend Rust (`safety.rs`, `watcher.rs`, `drive_poller.rs`, `auth.rs`, `remote.rs`, `tray.rs`, `instance.rs`).
+- **Interfaz más ágil y limpia:** validación robusta de fechas y temporizadores, reducción de re-renders y mejoras de estabilidad en todas las vistas y modales.
+- **Empaquetado `.AppImage` incremental:** reutilización inteligente de `GNUSync.AppDir` y modos `--fast` / `--full` en `scripts/build-appimage.sh`.
 
-- **Auditoría integral de QA, seguridad y concurrencia en Rust:** cancelación inmediata y priorizada (`biased` en `tokio::select!`) del motor de sincronización (`engine.rs`), sanitización anti *path-traversal* en el actualizador (`updater.rs`) y endurecimiento de `safety.rs`, `watcher.rs`, `drive_poller.rs`, `auth.rs`, `remote.rs`, `tray.rs` e `instance.rs`.
-- **Optimización y limpieza del frontend (React / TypeScript / i18n):** validación segura de fechas y temporizadores, reducción de re-renders, eliminación de código muerto y ajustes de estabilidad en todas las vistas y modales.
-- **Empaquetado `.AppImage` incremental (`scripts/build-appimage.sh`):** reutilización incremental de `GNUSync.AppDir` con modos `--fast` (`zstd` nivel 3) y `--full`.
+## ¿Por qué usar GNUSync?
 
-## Características principales
+- **Sincronización continua y transparente:** editás un archivo en tu carpeta local y se refleja automáticamente en Google Drive (y viceversa).
+- **Escudo anti-borrado:** protege tus archivos ante eliminaciones masivas accidentales y permite resolver conflictos sin perder datos.
+- **Bilingüe y nativo en escritorio:** ícono en la bandeja del sistema (*system tray*), notificaciones nativas y cambio instantáneo entre **Español e Inglés**.
+- **Privacidad total:** tus credenciales OAuth y tokens se guardan únicamente en tu equipo (GNOME Keyring); GNUSync conecta directo tu PC con tu cuenta de Google Drive.
 
-- Sincronización continua y transparente de Google Drive en Linux.
-- Interfaz moderna en escritorio con ícono en bandeja del sistema (*system tray*) y notificaciones nativas.
-- Asistente de configuración inicial (*onboarding*) con soporte para credenciales OAuth propias de Google Cloud Console (tus claves y tokens se almacenan localmente en tu equipo, nunca en servidores externos).
-- Empaquetado en un `.AppImage` autocontenido con runtime `libfuse3` y `rclone` integrado.
+## Cómo instalarlo en 3 pasos (Linux)
 
-## Instalación rápida (Linux `.AppImage`)
-
-1. Descargá `GNUSync_0.2.0_amd64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/gnusync/releases).
-2. Dale permisos de ejecución y ejecutalo:
+1. Descargá `GNUSync_0.2.0_amd64.AppImage` desde **[Último Release (v0.2.0)](https://github.com/avaloslucas/gnusync/releases/latest)**.
+2. Dale permiso de ejecución y abrilo:
    ```bash
    chmod +x GNUSync_0.2.0_amd64.AppImage
    ./GNUSync_0.2.0_amd64.AppImage
    ```
-   *(Podés integrarlo al menú de aplicaciones de Linux usando [appimage-setup](https://github.com/avaloslucas/appimage-setup)).*
+3. Desde la app (o usando **[appimage-setup](https://github.com/avaloslucas/appimage-setup)**) podés integrarlo al menú de aplicaciones y actualizarlo automáticamente con verificación **SHA-256**.
 
-## Compilación desde el código fuente
+<details>
+<summary><b>🛠️ Compilación desde el código fuente (desarrolladores)</b></summary>
+
+Construido con **Rust + Tauri v2**, **React + TypeScript + Tailwind CSS** y sidecar oficial de **rclone** (con runtime `libfuse3`).
 
 ```bash
 # 1. Instalar dependencias JS/TS
@@ -43,15 +61,13 @@ npm run tauri dev
 npm run build:appimage
 ```
 
-## Privacidad y seguridad
+</details>
 
-GNUSync funciona 100% de forma local entre tu computadora y tu cuenta de Google Drive. No incluye credenciales preconfiguradas ni recopila telemetría.
-
-## Apoyar el proyecto
+## ❤️ Apoyar el proyecto
 
 Si este proyecto te resultó útil y querés colaborar con su desarrollo continuo, podés hacer una contribución voluntaria:
 
-[![Contribuir con PayPal](https://img.shields.io/badge/Contribuir-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/lavalos84)
+[![Contribuir con PayPal](https://img.shields.io/badge/Contribuir_con_PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/lavalos84)
 
 ## Licencia
 
