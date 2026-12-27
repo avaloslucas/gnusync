@@ -6,9 +6,6 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
-  ChevronRight,
-  Folder,
-  FolderPlus,
   Loader2,
   Shield,
   Sparkles,
@@ -16,43 +13,47 @@ import {
 } from "lucide-react";
 import {
   getSyncModeOptions,
+  type PairBackupConfig,
   type PreSyncSummary,
-  type RemoteDirEntry,
   type SyncMode,
 } from "../types/gnusync";
 import { useI18n } from "../i18n";
+import { DriveFolderPicker } from "./DriveFolderPicker";
+import { BackupConfigSection, defaultBackupConfig } from "./BackupConfigSection";
 
 interface AddFolderModalProps {
+  driveQuotaTotal?: number | null;
   onClose: () => void;
   onAdded: () => void;
   showToast: (kind: "info" | "success" | "warn" | "error", text: string) => void;
 }
 
-export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalProps) {
+export function AddFolderModal({
+  driveQuotaTotal,
+  onClose,
+  onAdded,
+  showToast,
+}: AddFolderModalProps) {
   const { lang, t } = useI18n();
   const syncModeOptions = getSyncModeOptions(lang);
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [localPath, setLocalPath] = useState("");
   const [name, setName] = useState("");
 
-  // Explorador remoto de Drive
+  // Destino remoto de Drive
   const [remotePath, setRemotePath] = useState("");
-  const [remoteDirs, setRemoteDirs] = useState<RemoteDirEntry[]>([]);
-  const [loadingDirs, setLoadingDirs] = useState(false);
-  const [newFolderName, setNewFolderName] = useState("");
-  const [creatingDir, setCreatingDir] = useState(false);
 
   // Modo y opciones
   const [mode, setMode] = useState<SyncMode>("bidirectional");
   const [protectDeletes, setProtectDeletes] = useState(false);
   const [excludesText, setExcludesText] = useState("");
+  const [backup, setBackup] = useState<PairBackupConfig>(() => defaultBackupConfig());
 
   // Resumen humano pre-sync
   const [preview, setPreview] = useState<PreSyncSummary | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const dirReqSeqRef = useRef(0);
   const previewReqSeqRef = useRef(0);
 
   const invalidatePreview = () => {
@@ -60,33 +61,6 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
     setPreview(null);
     setLoadingPreview(false);
   };
-
-  const loadRemoteDirs = async (path: string) => {
-    const seq = ++dirReqSeqRef.current;
-    setLoadingDirs(true);
-    setError(null);
-    try {
-      const list = await invoke<RemoteDirEntry[]>("browse_remote_dirs", {
-        parentPath: path,
-      });
-      if (seq !== dirReqSeqRef.current) return;
-      setRemoteDirs(list);
-    } catch (e) {
-      if (seq === dirReqSeqRef.current) {
-        setError(t("add_folder.list_dirs_error", { error: String(e) }));
-      }
-    } finally {
-      if (seq === dirReqSeqRef.current) {
-        setLoadingDirs(false);
-      }
-    }
-  };
-
-  useEffect(() => {
-    if (step === 2) {
-      loadRemoteDirs(remotePath);
-    }
-  }, [step, remotePath]);
 
   const handlePickLocal = async () => {
     try {
@@ -100,26 +74,12 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
         invalidatePreview();
         const base = selected.split("/").filter(Boolean).pop() ?? t("common.folder_fallback");
         setName(base);
+        setBackup((prev) =>
+          prev.remote_path ? prev : { ...prev, remote_path: `Backups/${base}` }
+        );
       }
     } catch (e) {
       setError(t("add_folder.pick_error", { error: String(e) }));
-    }
-  };
-
-  const handleCreateRemoteFolder = async () => {
-    const clean = newFolderName.trim().replace(/^\/+|\/+$/g, "");
-    if (!clean) return;
-    setCreatingDir(true);
-    try {
-      const target = remotePath ? `${remotePath}/${clean}` : clean;
-      await invoke("create_drive_folder", { remotePath: target });
-      setNewFolderName("");
-      setRemotePath(target);
-      invalidatePreview();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setCreatingDir(false);
     }
   };
 
@@ -156,6 +116,10 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
   };
 
   const handleConfirmAdd = async () => {
+    if (backup.enabled && !backup.remote_path.trim()) {
+      setError(t("backup.dest_required_hint"));
+      return;
+    }
     setSaving(true);
     setError(null);
     const displayName = name.trim() || t("common.folder_fallback");
@@ -167,6 +131,7 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
         mode,
         protectDeletes,
         excludes: parsedExcludes(),
+        backup: backup.enabled ? backup : null,
       });
       showToast("success", t("add_folder.linked_toast", { name: displayName }));
       onAdded();
@@ -190,8 +155,6 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, saving]);
-
-  const breadcrumbs = remotePath ? remotePath.split("/").filter(Boolean) : [];
 
   return (
     <div
@@ -280,96 +243,14 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
         {/* Paso 2: Explorador remoto real de Google Drive */}
         {step === 2 && (
           <div className="space-y-4">
-            <div className="flex items-center gap-1 text-xs flex-wrap bg-black/[0.03] dark:bg-white/[0.05] px-3 py-2 rounded-xl">
-              <button
-                type="button"
-                onClick={() => {
-                  setRemotePath("");
-                  invalidatePreview();
-                }}
-                className="font-medium text-[#007AFF] hover:underline cursor-pointer"
-              >
-                {t("add_folder.my_drive")}
-              </button>
-              {breadcrumbs.map((seg, idx) => {
-                const sub = breadcrumbs.slice(0, idx + 1).join("/");
-                return (
-                  <span key={sub} className="inline-flex items-center gap-1">
-                    <ChevronRight className="w-3 h-3 opacity-50" />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRemotePath(sub);
-                        invalidatePreview();
-                      }}
-                      className="font-medium hover:underline cursor-pointer"
-                    >
-                      {seg}
-                    </button>
-                  </span>
-                );
-              })}
-            </div>
-
-            <div className="h-[clamp(140px,28vh,220px)] overflow-y-auto rounded-xl border border-black/10 dark:border-white/10 divide-y divide-black/[0.05] dark:divide-white/[0.06]">
-              {loadingDirs ? (
-                <div className="h-full flex items-center justify-center gap-2 text-xs text-black/50 dark:text-white/50">
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  {t("add_folder.loading_dirs")}
-                </div>
-              ) : remoteDirs.length === 0 ? (
-                <div className="h-full flex items-center justify-center text-xs text-black/45 dark:text-white/45 px-4 text-center">
-                  {t("add_folder.empty_dirs")}
-                </div>
-              ) : (
-                remoteDirs.map((dir) => (
-                  <button
-                    type="button"
-                    key={dir.path}
-                    onClick={() => {
-                      setRemotePath(dir.path);
-                      invalidatePreview();
-                    }}
-                    className="w-full flex items-center justify-between px-3.5 py-2.5 text-left text-xs hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition cursor-pointer"
-                  >
-                    <span className="flex items-center gap-2.5 font-medium">
-                      <Folder className="w-4 h-4 text-[#007AFF]" />
-                      {dir.name}
-                    </span>
-                    <ChevronRight className="w-3.5 h-3.5 opacity-45" />
-                  </button>
-                ))
-              )}
-            </div>
-
-            {/* Crear carpeta nueva en Drive */}
-            <div className="flex gap-2">
-              <input
-                value={newFolderName}
-                onChange={(e) => setNewFolderName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && newFolderName.trim() && !creatingDir) {
-                    e.preventDefault();
-                    handleCreateRemoteFolder();
-                  }
-                }}
-                placeholder={t("add_folder.new_folder_placeholder")}
-                className="icloud-input text-xs"
-              />
-              <button
-                type="button"
-                disabled={creatingDir || !newFolderName.trim()}
-                onClick={handleCreateRemoteFolder}
-                className="icloud-btn-secondary shrink-0 text-xs"
-              >
-                {creatingDir ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <FolderPlus className="w-3.5 h-3.5" />
-                )}
-                {t("common.create")}
-              </button>
-            </div>
+            <DriveFolderPicker
+              value={remotePath}
+              onChange={(nextPath) => {
+                setRemotePath(nextPath);
+                invalidatePreview();
+              }}
+              onError={setError}
+            />
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               <button type="button" onClick={() => goToStep(1)} className="icloud-btn-secondary">
@@ -462,6 +343,12 @@ export function AddFolderModal({ onClose, onAdded, showToast }: AddFolderModalPr
                 className="icloud-input font-mono text-xs"
               />
             </div>
+
+            <BackupConfigSection
+              value={backup}
+              onChange={setBackup}
+              driveQuotaTotal={driveQuotaTotal}
+            />
 
             {/* Tarjeta de confirmación humana Pre-Sync */}
             <div className="rounded-xl bg-black/[0.03] dark:bg-white/[0.05] p-3.5 space-y-2.5">

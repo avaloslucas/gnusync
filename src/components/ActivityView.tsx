@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
+  Archive,
   ArrowDownCircle,
   ArrowUpCircle,
   History,
@@ -186,6 +187,7 @@ export function ActivityView({ refreshKey, showToast }: ActivityViewProps) {
               ["all", t("activity.filter_all")],
               ["uploaded", t("activity.filter_uploaded")],
               ["downloaded", t("activity.filter_downloaded")],
+              ["backup", t("activity.filter_backup")],
               ["deleted", t("activity.filter_deleted")],
               ["conflict", t("activity.filter_conflict")],
               ["error", t("activity.filter_error")],
@@ -353,6 +355,8 @@ function ActionBadgeIcon({ action }: { action: string }) {
       return <ArrowUpCircle className="w-4 h-4 text-[#007AFF] shrink-0" />;
     case "downloaded":
       return <ArrowDownCircle className="w-4 h-4 text-emerald-500 shrink-0" />;
+    case "backup":
+      return <Archive className="w-4 h-4 text-indigo-500 shrink-0" />;
     case "deleted":
       return <Trash2 className="w-4 h-4 text-amber-500 shrink-0" />;
     case "error":

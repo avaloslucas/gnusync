@@ -15,15 +15,15 @@
 
 ---
 
-# GNUSync (v0.2.0)
+# GNUSync (v0.2.1)
 
 **Sincronizá tus carpetas de Google Drive en tiempo real en Linux, igual que iCloud o Google Drive de escritorio.** Viene listo en un único archivo `.AppImage`, en **Español e Inglés**, sin depender de servidores intermediarios ni telemetría.
 
-## ✨ Novedades de la última versión (v0.2.0)
+## ✨ Novedades de la última versión (v0.2.1)
 
-- **Mayor estabilidad y seguridad en el motor de sincronización:** cancelación inmediata y priorizada (`biased` en `tokio::select!`) en `engine.rs`, protección anti *path-traversal* en el actualizador (`updater.rs`) y auditoría integral de seguridad y concurrencia en todo el backend Rust (`safety.rs`, `watcher.rs`, `drive_poller.rs`, `auth.rs`, `remote.rs`, `tray.rs`, `instance.rs`).
-- **Interfaz más ágil y limpia:** validación robusta de fechas y temporizadores, reducción de re-renders y mejoras de estabilidad en todas las vistas y modales.
-- **Empaquetado `.AppImage` incremental:** reutilización inteligente de `GNUSync.AppDir` y modos `--fast` / `--full` en `scripts/build-appimage.sh`.
+- **Copias de seguridad programadas en Google Drive (opcional por carpeta):** nuevo motor `sync/backup.rs`, sección de configuración (`BackupConfigSection.tsx`) y explorador/creador de carpetas destino en Drive (`DriveFolderPicker.tsx`) para guardar respaldos independientes con fecha en otra carpeta de Google Drive.
+- **Programación flexible y disparo en 1 clic:** frecuencia **semanal** o **mensual** (cada *N* semanas/meses), botón **Hacer copia de seguridad ahora**, estado visible en cada tarjeta y filtro **Respaldos** en la vista de Actividad.
+- **Limpieza automática segura de copias antiguas:** retención opcional por **antigüedad** (días/semanas/meses) o por **porcentaje máximo de cuota de Drive**; solo borra copias con fecha creadas por GNUSync (enviándolas a la Papelera de Drive) y **conserva siempre al menos la copia más reciente**. Traducción completa **Español / English**.
 
 ## ¿Por qué usar GNUSync?
 
@@ -34,11 +34,11 @@
 
 ## Cómo instalarlo en 3 pasos (Linux)
 
-1. Descargá `GNUSync_0.2.0_amd64.AppImage` desde **[Último Release (v0.2.0)](https://github.com/avaloslucas/gnusync/releases/latest)**.
+1. Descargá `GNUSync_0.2.1_amd64.AppImage` desde **[Último Release (v0.2.1)](https://github.com/avaloslucas/gnusync/releases/latest)**.
 2. Dale permiso de ejecución y abrilo:
    ```bash
-   chmod +x GNUSync_0.2.0_amd64.AppImage
-   ./GNUSync_0.2.0_amd64.AppImage
+   chmod +x GNUSync_0.2.1_amd64.AppImage
+   ./GNUSync_0.2.1_amd64.AppImage
    ```
 3. Desde la app (o usando **[appimage-setup](https://github.com/avaloslucas/appimage-setup)**) podés integrarlo al menú de aplicaciones y actualizarlo automáticamente con verificación **SHA-256**.
 

@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod drive_poller;
 pub mod engine;
 pub mod safety;
@@ -10,6 +11,7 @@ use crate::rclone::auth::OAuthTokenCoordinator;
 use crate::rclone::parser::{FileOpKind, RcloneLogEvent, SyncStats};
 use crate::rclone::remote::{count_remote_google_docs, count_remote_regular_files};
 use crate::rclone::RcloneError;
+use crate::sync::backup::{is_backup_due, run_pair_backup};
 use crate::sync::drive_poller::{DriveChangesPoller, PollError};
 use crate::sync::engine::{format_remote_target, is_local_mock_remote, run_pair_sync, EngineRunOptions};
 use crate::sync::safety::{
@@ -53,6 +55,8 @@ pub struct PairRuntimeState {
     pub pending_approval: Option<PendingSafetyApproval>,
     pub watched_dirs: usize,
     pub watcher_warning: Option<String>,
+    #[serde(default)]
+    pub backup_running: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +83,10 @@ pub struct PairSyncMeta {
     pub last_sync_at: Option<String>,
     pub skipped_gdocs_count: u64,
     pub skipped_excluded_count: u64,
+    #[serde(default)]
+    pub last_backup_at: Option<String>,
+    #[serde(default)]
+    pub last_backup_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +136,7 @@ struct CoordinatorInner {
     auth_expired: bool,
     pair_states: HashMap<String, PairRuntimeState>,
     running_cancels: HashMap<String, watch::Sender<bool>>,
+    running_backup_cancels: HashMap<String, watch::Sender<bool>>,
     pending_reruns: HashSet<String>,
     local_delete_bursts: HashMap<String, usize>,
     last_gdocs_check: HashMap<String, std::time::Instant>,
@@ -142,6 +151,7 @@ pub struct SyncCoordinator {
     echo_cache: Arc<EchoSuppressionCache>,
     watcher_mgr: Arc<FolderWatcherManager>,
     sync_semaphore: Arc<Semaphore>,
+    backup_semaphore: Arc<Semaphore>,
     poller_reset: Arc<Notify>,
     timer_notify: Arc<Notify>,
     emit_lock: Arc<Mutex<()>>,
@@ -178,6 +188,7 @@ impl SyncCoordinator {
                     pending_approval: None,
                     watched_dirs: 0,
                     watcher_warning: None,
+                    backup_running: false,
                 },
             );
         }
@@ -196,6 +207,7 @@ impl SyncCoordinator {
             echo_cache,
             watcher_mgr,
             sync_semaphore: Arc::new(Semaphore::new(2)),
+            backup_semaphore: Arc::new(Semaphore::new(1)),
             poller_reset: Arc::new(Notify::new()),
             timer_notify: Arc::new(Notify::new()),
             emit_lock: Arc::new(Mutex::new(())),
@@ -207,6 +219,7 @@ impl SyncCoordinator {
                 auth_expired: false,
                 pair_states,
                 running_cancels: HashMap::new(),
+                running_backup_cancels: HashMap::new(),
                 pending_reruns: HashSet::new(),
                 local_delete_bursts: HashMap::new(),
                 last_gdocs_check: HashMap::new(),
@@ -265,6 +278,7 @@ impl SyncCoordinator {
                     pending_approval: None,
                     watched_dirs: count,
                     watcher_warning: None,
+                    backup_running: false,
                 });
             entry.watched_dirs = count;
         }
@@ -455,6 +469,32 @@ impl SyncCoordinator {
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(poll_secs)) => {}
                 }
+            }
+        });
+
+        // 5. Planificador de copias de seguridad programadas en Google Drive (chequeo cada 15 min)
+        let me_backup = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            loop {
+                let (has_account, pairs) = {
+                    let cfg = me_backup.config.read().await;
+                    (cfg.account.is_some(), cfg.pairs.clone())
+                };
+                let auth_expired = me_backup.inner.lock().await.auth_expired;
+                if has_account && !auth_expired && !me_backup.is_globally_blocked().await {
+                    let now = Utc::now();
+                    for p in pairs.into_iter().filter(|p| p.enabled && !p.paused) {
+                        if let Some(ref bcfg) = p.backup {
+                            if is_backup_due(bcfg, now) {
+                                if let Err(e) = me_backup.trigger_pair_backup(p.id.clone(), false).await {
+                                    warn!("No se pudo iniciar backup programado de '{}': {e}", p.name);
+                                }
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(15 * 60)).await;
             }
         });
     }
@@ -651,6 +691,9 @@ impl SyncCoordinator {
         for (_, cancel_tx) in inner.running_cancels.iter() {
             let _ = cancel_tx.send(true);
         }
+        for (_, cancel_tx) in inner.running_backup_cancels.iter() {
+            let _ = cancel_tx.send(true);
+        }
     }
 
     async fn wait_for_pairs_stopped(&self, pair_ids: &[String], timeout_ms: u64) {
@@ -658,9 +701,10 @@ impl SyncCoordinator {
         for _ in 0..steps {
             let still_running = {
                 let inner = self.inner.lock().await;
-                pair_ids
-                    .iter()
-                    .any(|pid| inner.running_cancels.contains_key(pid))
+                pair_ids.iter().any(|pid| {
+                    inner.running_cancels.contains_key(pid)
+                        || inner.running_backup_cancels.contains_key(pid)
+                })
             };
             if !still_running {
                 break;
@@ -676,12 +720,16 @@ impl SyncCoordinator {
             let mut inner = self.inner.lock().await;
             inner.pending_reruns.remove(pair_id);
             inner.local_delete_bursts.remove(pair_id);
+            let mut running = false;
             if let Some(tx) = inner.running_cancels.get(pair_id) {
                 let _ = tx.send(true);
-                true
-            } else {
-                false
+                running = true;
             }
+            if let Some(tx) = inner.running_backup_cancels.get(pair_id) {
+                let _ = tx.send(true);
+                running = true;
+            }
+            running
         };
 
         if was_running {
@@ -692,6 +740,7 @@ impl SyncCoordinator {
         {
             let mut inner = self.inner.lock().await;
             inner.running_cancels.remove(pair_id);
+            inner.running_backup_cancels.remove(pair_id);
             inner.pending_reruns.remove(pair_id);
             inner.local_delete_bursts.remove(pair_id);
             inner.last_gdocs_check.remove(pair_id);
@@ -701,6 +750,7 @@ impl SyncCoordinator {
         let _ = self.db.resolve_conflicts_for_pair(pair_id);
         let _ = std::fs::remove_dir_all(self.paths.bisync_workdir(pair_id));
         let _ = std::fs::remove_file(self.paths.filter_file_path(pair_id));
+        let _ = std::fs::remove_file(self.paths.filter_file_path(&format!("{pair_id}-backup")));
         self.refresh_watchers().await;
     }
 
@@ -711,14 +761,19 @@ impl SyncCoordinator {
         let running_ids: Vec<String> = {
             let mut inner = self.inner.lock().await;
             inner.pending_reruns.clear();
-            inner
+            let mut ids: HashSet<String> = inner
                 .running_cancels
                 .iter()
                 .map(|(pid, tx)| {
                     let _ = tx.send(true);
                     pid.clone()
                 })
-                .collect()
+                .collect();
+            for (pid, tx) in inner.running_backup_cancels.iter() {
+                let _ = tx.send(true);
+                ids.insert(pid.clone());
+            }
+            ids.into_iter().collect()
         };
         if !running_ids.is_empty() {
             self.wait_for_pairs_stopped(&running_ids, 5000).await;
@@ -726,6 +781,7 @@ impl SyncCoordinator {
         {
             let mut inner = self.inner.lock().await;
             inner.running_cancels.clear();
+            inner.running_backup_cancels.clear();
             inner.pending_reruns.clear();
             inner.local_delete_bursts.clear();
             inner.last_gdocs_check.clear();
@@ -744,14 +800,19 @@ impl SyncCoordinator {
             let mut inner = self.inner.lock().await;
             inner.pending_reruns.clear();
             inner.local_delete_bursts.clear();
-            inner
+            let mut ids: HashSet<String> = inner
                 .running_cancels
                 .iter()
                 .map(|(pid, tx)| {
                     let _ = tx.send(true);
                     pid.clone()
                 })
-                .collect()
+                .collect();
+            for (pid, tx) in inner.running_backup_cancels.iter() {
+                let _ = tx.send(true);
+                ids.insert(pid.clone());
+            }
+            ids.into_iter().collect()
         };
         if !active_ids.is_empty() {
             self.wait_for_pairs_stopped(&active_ids, 5500).await;
@@ -763,6 +824,7 @@ impl SyncCoordinator {
         {
             let mut inner = self.inner.lock().await;
             inner.running_cancels.clear();
+            inner.running_backup_cancels.clear();
             inner.pending_reruns.clear();
             inner.local_delete_bursts.clear();
             inner.auth_expired = false;
@@ -771,6 +833,7 @@ impl SyncCoordinator {
                 st.status_message = None;
                 st.last_error = None;
                 st.pending_approval = None;
+                st.backup_running = false;
             }
         }
         let db = self.db.clone();
@@ -928,6 +991,11 @@ impl SyncCoordinator {
                             last_sync_at: p.last_sync_at.clone(),
                             skipped_gdocs_count: p.skipped_gdocs_count,
                             skipped_excluded_count: p.skipped_excluded_count,
+                            last_backup_at: p.backup.as_ref().and_then(|b| b.last_backup_at.clone()),
+                            last_backup_status: p
+                                .backup
+                                .as_ref()
+                                .and_then(|b| b.last_backup_status.clone()),
                         },
                     )
                 })
@@ -1130,6 +1198,7 @@ impl SyncCoordinator {
                         pending_approval: None,
                         watched_dirs: 0,
                         watcher_warning: None,
+                        backup_running: false,
                     });
                 st.status = if has_until {
                     PairRuntimeStatus::PausedTimed
@@ -1149,6 +1218,7 @@ impl SyncCoordinator {
                         pending_approval: None,
                         watched_dirs: 0,
                         watcher_warning: None,
+                        backup_running: false,
                     });
                 st.status = PairRuntimeStatus::PausedContext;
                 st.status_message = Some(ctx_reason);
@@ -1180,6 +1250,7 @@ impl SyncCoordinator {
                         pending_approval: None,
                         watched_dirs: 0,
                         watcher_warning: None,
+                        backup_running: false,
                     });
                 st.status = PairRuntimeStatus::Queued;
                 st.status_message = Some("En cola de sincronización…".into());
@@ -1528,6 +1599,7 @@ impl SyncCoordinator {
                     pending_approval: None,
                     watched_dirs: 0,
                     watcher_warning: None,
+                    backup_running: false,
                 });
             st.status = PairRuntimeStatus::Syncing;
             st.status_message = Some("Preparando sincronización…".into());
@@ -2210,6 +2282,7 @@ impl SyncCoordinator {
                     pending_approval: None,
                     watched_dirs: 0,
                     watcher_warning: None,
+                    backup_running: false,
                 });
             st.status = PairRuntimeStatus::AwaitingApproval;
             st.status_message = Some(reason.clone());
@@ -2220,18 +2293,248 @@ impl SyncCoordinator {
             .await;
     }
 
+    /// Ejecuta la copia de seguridad en Drive para una carpeta (manual o programada).
+    pub async fn trigger_pair_backup(
+        self: &Arc<Self>,
+        pair_id: String,
+        manual: bool,
+    ) -> Result<(), String> {
+        let (pair, backup_cfg, settings, has_account, using_custom_oauth) = {
+            let cfg = self.config.read().await;
+            let pair = cfg
+                .pairs
+                .iter()
+                .find(|p| p.id == pair_id)
+                .cloned()
+                .ok_or_else(|| "Carpeta no encontrada".to_string())?;
+            let bcfg = pair
+                .backup
+                .clone()
+                .filter(|b| b.enabled && !b.remote_path.trim().is_empty())
+                .ok_or_else(|| {
+                    "Esta carpeta no tiene una copia de seguridad en Drive configurada y activa."
+                        .to_string()
+                })?;
+            (
+                pair,
+                bcfg,
+                cfg.settings.clone(),
+                cfg.account.is_some(),
+                cfg.account
+                    .as_ref()
+                    .map(|a| a.using_custom_oauth)
+                    .unwrap_or(false),
+            )
+        };
+
+        if !has_account && !backup_cfg.remote_path.starts_with("local://") {
+            return Err("No hay una cuenta de Google Drive conectada.".into());
+        }
+
+        if !manual && (pair.paused || !pair.enabled || self.is_globally_blocked().await) {
+            return Ok(());
+        }
+
+        let cancel_rx = {
+            let mut inner = self.inner.lock().await;
+            if inner.auth_expired {
+                return Err("La sesión de Google Drive expiró. Reconectá tu cuenta primero.".into());
+            }
+            if manual && inner.global_paused {
+                return Err("La sincronización global está en pausa.".into());
+            }
+            if inner.running_backup_cancels.contains_key(&pair_id) {
+                return if manual {
+                    Err("Ya hay una copia de seguridad en curso para esta carpeta.".into())
+                } else {
+                    Ok(())
+                };
+            }
+            let (tx, rx) = watch::channel(false);
+            inner.running_backup_cancels.insert(pair_id.clone(), tx);
+            let st = inner
+                .pair_states
+                .entry(pair_id.clone())
+                .or_insert_with(|| PairRuntimeState {
+                    pair_id: pair_id.clone(),
+                    status: PairRuntimeStatus::Idle,
+                    status_message: None,
+                    last_error: None,
+                    pending_approval: None,
+                    watched_dirs: 0,
+                    watcher_warning: None,
+                    backup_running: true,
+                });
+            st.backup_running = true;
+            rx
+        };
+
+        self.emit_snapshot().await;
+
+        let me = self.clone();
+        tokio::spawn(async move {
+            let _permit = me.backup_semaphore.acquire().await.ok();
+            let now = Utc::now();
+            let res = run_pair_backup(
+                &me.paths,
+                &me.secrets,
+                &me.token_coord,
+                &pair,
+                &backup_cfg,
+                &settings,
+                using_custom_oauth,
+                now,
+                None,
+                cancel_rx,
+            )
+            .await;
+
+            match res {
+                Ok(outcome) => {
+                    let pruned_total = outcome.pruned_by_age + outcome.pruned_by_quota;
+                    let status_text = if pruned_total > 0 {
+                        format!(
+                            "OK ({}, {} antiguas eliminadas)",
+                            outcome.snapshot_name, pruned_total
+                        )
+                    } else {
+                        format!("OK ({})", outcome.snapshot_name)
+                    };
+                    let activity_msg = if pruned_total > 0 {
+                        format!(
+                            "Copia creada · {} copia(s) antigua(s) purgada(s) (edad: {}, cuota: {})",
+                            pruned_total, outcome.pruned_by_age, outcome.pruned_by_quota
+                        )
+                    } else {
+                        "Copia de seguridad completada en Google Drive".to_string()
+                    };
+                    let db_ref = me.db.clone();
+                    let pid_log = pair.id.clone();
+                    let pname_log = pair.name.clone();
+                    let snap_log = format!("{}/{}", backup_cfg.remote_path, outcome.snapshot_name);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = db_ref.record_activity(
+                            &pid_log,
+                            &pname_log,
+                            "backup",
+                            &snap_log,
+                            0,
+                            "ok",
+                            Some(&activity_msg),
+                        );
+                    })
+                    .await;
+                    {
+                        let mut cfg = me.config.write().await;
+                        if let Some(p) = cfg.pairs.iter_mut().find(|p| p.id == pair_id) {
+                            if let Some(ref mut b) = p.backup {
+                                b.last_backup_at = Some(now.to_rfc3339());
+                                b.last_backup_status = Some(status_text);
+                            }
+                        }
+                        let _ = save_config_atomic(&me.paths, &cfg);
+                    }
+                    info!(
+                        "Copia de seguridad completada para '{}': {}/{}",
+                        pair.name, backup_cfg.remote_path, outcome.snapshot_name
+                    );
+                }
+                Err(RcloneError::Cancelled) => {
+                    info!("Copia de seguridad cancelada para '{}'", pair.name);
+                }
+                Err(RcloneError::AuthExpired) => {
+                    let msg = "Token de Google Drive expirado durante copia de seguridad.";
+                    let db_ref = me.db.clone();
+                    let pid_log = pair.id.clone();
+                    let pname_log = pair.name.clone();
+                    let dst_log = backup_cfg.remote_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = db_ref.record_activity(
+                            &pid_log,
+                            &pname_log,
+                            "error",
+                            &dst_log,
+                            0,
+                            "error",
+                            Some(msg),
+                        );
+                    })
+                    .await;
+                    {
+                        let mut cfg = me.config.write().await;
+                        if let Some(p) = cfg.pairs.iter_mut().find(|p| p.id == pair_id) {
+                            if let Some(ref mut b) = p.backup {
+                                b.last_backup_status = Some(format!("Error: {msg}"));
+                            }
+                        }
+                        let _ = save_config_atomic(&me.paths, &cfg);
+                    }
+                    let mut inner = me.inner.lock().await;
+                    inner.auth_expired = true;
+                }
+                Err(err) => {
+                    let structured = classify_rclone_error(&err, using_custom_oauth);
+                    let err_summary = format!("Error: {}", structured.message);
+                    let db_ref = me.db.clone();
+                    let pid_log = pair.id.clone();
+                    let pname_log = pair.name.clone();
+                    let dst_log = backup_cfg.remote_path.clone();
+                    let msg_log = format!("Copia de seguridad — {}", structured.message);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = db_ref.record_activity(
+                            &pid_log,
+                            &pname_log,
+                            "error",
+                            &dst_log,
+                            0,
+                            "error",
+                            Some(&msg_log),
+                        );
+                    })
+                    .await;
+                    {
+                        let mut cfg = me.config.write().await;
+                        if let Some(p) = cfg.pairs.iter_mut().find(|p| p.id == pair_id) {
+                            if let Some(ref mut b) = p.backup {
+                                b.last_backup_status = Some(err_summary);
+                            }
+                        }
+                        let _ = save_config_atomic(&me.paths, &cfg);
+                    }
+                    warn!("Fallo en copia de seguridad de '{}': {}", pair.name, err);
+                }
+            }
+
+            {
+                let mut inner = me.inner.lock().await;
+                inner.running_backup_cancels.remove(&pair_id);
+                if let Some(st) = inner.pair_states.get_mut(&pair_id) {
+                    st.backup_running = false;
+                }
+            }
+            me.emit_snapshot().await;
+        });
+
+        Ok(())
+    }
+
     pub async fn shutdown(&self) {
         self.watcher_mgr.stop_all();
         let running_ids: Vec<String> = {
             let inner = self.inner.lock().await;
-            inner
+            let mut ids: HashSet<String> = inner
                 .running_cancels
                 .iter()
                 .map(|(pid, tx)| {
                     let _ = tx.send(true);
                     pid.clone()
                 })
-                .collect()
+                .collect();
+            for (pid, tx) in inner.running_backup_cancels.iter() {
+                let _ = tx.send(true);
+                ids.insert(pid.clone());
+            }
+            ids.into_iter().collect()
         };
         if !running_ids.is_empty() {
             // Esperar hasta 5s para que `rclone bisync` reciba SIGTERM y limpie sus `.lck`

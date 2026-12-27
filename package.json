@@ -1,6 +1,6 @@
 {
   "name": "gnusync",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "GNUSync — Sincronización de Google Drive en tiempo real estilo iCloud para Linux (.AppImage)",

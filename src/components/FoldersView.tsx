@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
+  Archive,
   ArrowLeftRight,
   ArrowRight,
   ArrowLeft,
@@ -15,6 +16,7 @@ import {
   FolderOpen,
   HelpCircle,
   KeyRound,
+  Loader2,
   Pause,
   Play,
   Plus,
@@ -55,6 +57,7 @@ import { useI18n } from "../i18n";
 interface FoldersViewProps {
   pairs: SyncPair[];
   snapshot: GlobalSyncSnapshot;
+  driveQuotaTotal?: number | null;
   onAddFolder: () => void;
   onOpenSafetyApproval: (pairId: string) => void;
   onOpenConflicts: () => void;
@@ -66,6 +69,7 @@ interface FoldersViewProps {
 export function FoldersView({
   pairs,
   snapshot,
+  driveQuotaTotal,
   onAddFolder,
   onOpenSafetyApproval,
   onOpenConflicts,
@@ -101,7 +105,12 @@ export function FoldersView({
   };
 
   const hasSyncedPairs = pairs.some((p) =>
-    Boolean(p.last_sync_at || snapshot.pair_meta?.[p.id]?.last_sync_at)
+    Boolean(
+      p.last_sync_at ||
+        snapshot.pair_meta?.[p.id]?.last_sync_at ||
+        p.backup?.last_backup_at ||
+        snapshot.pair_meta?.[p.id]?.last_backup_at
+    )
   );
   const needsClockTick = hasSyncedPairs || Boolean(snapshot.paused_until);
 
@@ -155,6 +164,7 @@ export function FoldersView({
           mode: pair.mode,
           protectDeletes: !pair.protect_deletes,
           excludes: pair.excludes,
+          backup: pair.backup ?? null,
         });
         showToast(
           "info",
@@ -163,6 +173,16 @@ export function FoldersView({
             : t("folders.protect_off_toast", { name: pair.name })
         );
         onRefresh();
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    });
+
+  const handleRunBackupNow = (pair: SyncPair) =>
+    runPairAction(pair.id, async () => {
+      try {
+        await invoke("run_pair_backup_now", { pairId: pair.id });
+        showToast("info", t("backup.started_toast", { name: pair.name }));
       } catch (e) {
         showToast("error", String(e));
       }
@@ -342,6 +362,15 @@ export function FoldersView({
                   last_sync_at: liveMeta.last_sync_at,
                   skipped_gdocs_count: liveMeta.skipped_gdocs_count,
                   skipped_excluded_count: liveMeta.skipped_excluded_count,
+                  backup: rawPair.backup
+                    ? {
+                        ...rawPair.backup,
+                        last_backup_at:
+                          liveMeta.last_backup_at ?? rawPair.backup.last_backup_at,
+                        last_backup_status:
+                          liveMeta.last_backup_status ?? rawPair.backup.last_backup_status,
+                      }
+                    : rawPair.backup,
                 }
               : rawPair;
             const rt = snapshot.pair_states[pair.id];
@@ -359,6 +388,7 @@ export function FoldersView({
                 onDismissInspect={() => setInspectResult(null)}
                 onSyncNow={() => handleSyncNow(pair, false)}
                 onForceResync={() => handleSyncNow(pair, true)}
+                onRunBackupNow={() => handleRunBackupNow(pair)}
                 onEdit={() => setEditingPairId(pair.id)}
                 onTogglePause={() => handleTogglePause(pair)}
                 onToggleProtect={() => handleToggleProtectDeletes(pair)}
@@ -391,6 +421,7 @@ export function FoldersView({
           return editingRaw ? (
             <EditFolderModal
               pair={editingRaw}
+              driveQuotaTotal={driveQuotaTotal}
               onClose={() => setEditingPairId(null)}
               onSaved={onRefresh}
               showToast={showToast}
@@ -435,6 +466,7 @@ function PairCard({
   onDismissInspect,
   onSyncNow,
   onForceResync,
+  onRunBackupNow,
   onEdit,
   onTogglePause,
   onToggleProtect,
@@ -457,6 +489,7 @@ function PairCard({
   onDismissInspect: () => void;
   onSyncNow: () => void;
   onForceResync: () => void;
+  onRunBackupNow: () => void;
   onEdit: () => void;
   onTogglePause: () => void;
   onToggleProtect: () => void;
@@ -475,6 +508,8 @@ function PairCard({
   const isSyncing = status === "syncing";
   const isQueued = status === "queued";
   const isApproval = status === "awaiting_approval";
+  const backupEnabled = Boolean(pair.backup?.enabled && pair.backup.remote_path);
+  const isBackupRunning = Boolean(runtime?.backup_running);
 
   const ModeIcon =
     pair.mode === "bidirectional"
@@ -506,6 +541,27 @@ function PairCard({
                 >
                   <Shield className="w-3 h-3" />
                   {t("folders.no_deletes_badge")}
+                </span>
+              )}
+              {backupEnabled && pair.backup && (
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.6875rem] font-medium bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                  title={`Drive:/${pair.backup.remote_path}${
+                    pair.backup.last_backup_status ? ` · ${pair.backup.last_backup_status}` : ""
+                  }`}
+                >
+                  {isBackupRunning ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Archive className="w-3 h-3" />
+                  )}
+                  {isBackupRunning
+                    ? t("backup.running_pill")
+                    : pair.backup.last_backup_at
+                    ? t("backup.badge_with_time", {
+                        time: formatRelativeTime(pair.backup.last_backup_at, lang),
+                      })
+                    : t("backup.badge_scheduled")}
                 </span>
               )}
               <StatusPill status={status} lastSyncAt={pair.last_sync_at} />
@@ -589,6 +645,23 @@ function PairCard({
               className={`w-4 h-4 ${pair.protect_deletes ? "text-emerald-500" : ""}`}
             />
           </IconAction>
+          {backupEnabled && (
+            <IconAction
+              title={
+                isBackupRunning
+                  ? t("backup.running_pill")
+                  : t("backup.run_now_tip")
+              }
+              onClick={onRunBackupNow}
+              disabled={isBackupRunning || isGloballyPaused || isCardBusy}
+            >
+              {isBackupRunning ? (
+                <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
+              ) : (
+                <Archive className="w-4 h-4 text-indigo-500" />
+              )}
+            </IconAction>
+          )}
           <IconAction title={t("folders.action_edit_tip")} onClick={onEdit} disabled={isCardBusy}>
             <SlidersHorizontal className="w-4 h-4" />
           </IconAction>

@@ -646,6 +646,7 @@ mod tests {
                 pending_approval: None,
                 watched_dirs: 0,
                 watcher_warning: None,
+                backup_running: false,
             },
         );
         assert_eq!(

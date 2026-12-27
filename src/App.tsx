@@ -448,6 +448,7 @@ export default function App() {
             <FoldersView
               pairs={config.pairs}
               snapshot={snapshot}
+              driveQuotaTotal={profile?.quota.total ?? null}
               onAddFolder={() => setShowAddFolder(true)}
               onOpenSafetyApproval={(pairId) => setActiveApprovalPairId(pairId)}
               onOpenConflicts={() => setShowConflictsModal(true)}
@@ -498,6 +499,7 @@ export default function App() {
       <Suspense fallback={null}>
         {showAddFolder && (
           <AddFolderModal
+            driveQuotaTotal={profile?.quota.total ?? null}
             onClose={() => setShowAddFolder(false)}
             onAdded={() => refreshBootstrap(false)}
             showToast={showToast}

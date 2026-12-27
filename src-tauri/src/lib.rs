@@ -8,7 +8,7 @@ pub mod tray;
 
 use crate::config::{
     clamp_ui_scale, load_config_with_recovery, save_config_atomic, AccountConfig, AppConfig,
-    AppPaths, GlobalSettings, SyncMode, SyncPair,
+    AppPaths, GlobalSettings, PairBackupConfig, SyncMode, SyncPair,
 };
 use crate::db::{ActivityEntry, ConflictRecord, HistoryDb, TrashItem};
 use crate::rclone::auth::{
@@ -532,6 +532,62 @@ fn remote_paths_overlap(a: &str, b: &str) -> bool {
         || cb.starts_with(&format!("{ca}/"))
 }
 
+fn validate_backup_config(
+    backup: Option<PairBackupConfig>,
+    this_pair_id: Option<&str>,
+    this_remote_path: &str,
+    existing_pairs: &[SyncPair],
+) -> Result<Option<PairBackupConfig>, String> {
+    let Some(raw_cfg) = backup else {
+        return Ok(None);
+    };
+    let cfg = raw_cfg.sanitized();
+    if !cfg.enabled {
+        return Ok(Some(cfg));
+    }
+
+    if cfg.remote_path.is_empty() {
+        return Err(
+            "Para activar la copia de seguridad en Drive debés elegir o crear una carpeta de destino específica (no la raíz de Mi unidad)."
+                .into(),
+        );
+    }
+
+    if remote_paths_overlap(&cfg.remote_path, this_remote_path) {
+        return Err(
+            "La carpeta de copia de seguridad no puede solaparse con la propia carpeta sincronizada en Drive. Elegí una ubicación independiente (p. ej. Backups/...)."
+                .into(),
+        );
+    }
+
+    for other in existing_pairs {
+        if this_pair_id.map(|id| id == other.id).unwrap_or(false) {
+            continue;
+        }
+        if remote_paths_overlap(&cfg.remote_path, &other.remote_path) {
+            return Err(format!(
+                "La carpeta de copia de seguridad se solapa con la carpeta sincronizada '{}' (Drive:/{}). Elegí otra ubicación en Drive.",
+                other.name,
+                if other.remote_path.is_empty() {
+                    "(Raíz)"
+                } else {
+                    &other.remote_path
+                }
+            ));
+        }
+        if let Some(ref other_b) = other.backup {
+            if other_b.enabled && remote_paths_overlap(&cfg.remote_path, &other_b.remote_path) {
+                return Err(format!(
+                    "La carpeta de copia de seguridad se solapa con el respaldo de '{}' (Drive:/{}). Elegí una subcarpeta propia para evitar mezclar copias.",
+                    other.name, other_b.remote_path
+                ));
+            }
+        }
+    }
+
+    Ok(Some(cfg))
+}
+
 #[tauri::command]
 async fn add_sync_pair(
     state: State<'_, AppState>,
@@ -541,6 +597,7 @@ async fn add_sync_pair(
     mode: SyncMode,
     protect_deletes: bool,
     excludes: Vec<String>,
+    backup: Option<PairBackupConfig>,
 ) -> Result<SyncPair, String> {
     let local_p = Path::new(&local_path);
     if !local_p.is_dir() {
@@ -558,7 +615,7 @@ async fn add_sync_pair(
         ));
     }
 
-    let pair = SyncPair::new(
+    let mut pair = SyncPair::new(
         name,
         norm_str.to_string(),
         remote_path,
@@ -593,6 +650,23 @@ async fn add_sync_pair(
                 }
             ));
         }
+        if let Some(existing) = cfg.pairs.iter().find(|p| {
+            p.backup
+                .as_ref()
+                .map(|b| b.enabled && remote_paths_overlap(&b.remote_path, &pair.remote_path))
+                .unwrap_or(false)
+        }) {
+            let b_path = existing
+                .backup
+                .as_ref()
+                .map(|b| b.remote_path.as_str())
+                .unwrap_or("");
+            return Err(format!(
+                "El destino en Drive se solapa con la copia de seguridad de '{}' (Drive:/{}). Elegí otra carpeta remota.",
+                existing.name, b_path
+            ));
+        }
+        pair.backup = validate_backup_config(backup, None, &pair.remote_path, &cfg.pairs)?;
         cfg.pairs.push(pair.clone());
         save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
     }
@@ -610,14 +684,34 @@ async fn update_sync_pair(
     mode: SyncMode,
     protect_deletes: bool,
     excludes: Vec<String>,
+    backup: Option<PairBackupConfig>,
 ) -> Result<SyncPair, String> {
     let (updated, changed_filters) = {
         let mut cfg = state.coordinator.config.write().await;
-        let pair = cfg
+        let idx = cfg
             .pairs
-            .iter_mut()
-            .find(|p| p.id == pair_id)
+            .iter()
+            .position(|p| p.id == pair_id)
             .ok_or_else(|| "Carpeta no encontrada".to_string())?;
+
+        let pair_remote = cfg.pairs[idx].remote_path.clone();
+        let prev_backup = cfg.pairs[idx].backup.clone();
+        let mut validated_backup =
+            validate_backup_config(backup, Some(&pair_id), &pair_remote, &cfg.pairs)?;
+
+        // Preservar metadatos de la última copia si el destino no cambió
+        if let (Some(ref mut next_b), Some(ref prev_b)) = (&mut validated_backup, &prev_backup) {
+            if next_b.remote_path == prev_b.remote_path {
+                if next_b.last_backup_at.is_none() {
+                    next_b.last_backup_at = prev_b.last_backup_at.clone();
+                }
+                if next_b.last_backup_status.is_none() {
+                    next_b.last_backup_status = prev_b.last_backup_status.clone();
+                }
+            }
+        }
+
+        let pair = &mut cfg.pairs[idx];
         if let Some(new_name) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             pair.name = new_name.to_string();
         }
@@ -633,6 +727,7 @@ async fn update_sync_pair(
         pair.mode = mode;
         pair.protect_deletes = protect_deletes;
         pair.excludes = excludes;
+        pair.backup = validated_backup;
         let clone = pair.clone();
         save_config_atomic(&state.coordinator.paths, &cfg).map_err(|e| e.to_string())?;
         (clone, changed)
@@ -646,6 +741,11 @@ async fn update_sync_pair(
             .await;
     }
     Ok(updated)
+}
+
+#[tauri::command]
+async fn run_pair_backup_now(state: State<'_, AppState>, pair_id: String) -> Result<(), String> {
+    state.coordinator.trigger_pair_backup(pair_id, true).await
 }
 
 #[tauri::command]
@@ -1408,6 +1508,7 @@ pub fn run() {
             preview_new_pair,
             add_sync_pair,
             update_sync_pair,
+            run_pair_backup_now,
             remove_sync_pair,
             sync_pair_now,
             sync_all_now,
@@ -1441,4 +1542,79 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Error ejecutando GNUSync");
+}
+
+#[cfg(test)]
+mod backup_validation_tests {
+    use super::*;
+    use crate::config::{BackupRetentionUnit, BackupScheduleKind};
+
+    fn mk_backup(enabled: bool, path: &str) -> PairBackupConfig {
+        PairBackupConfig {
+            enabled,
+            remote_path: path.into(),
+            schedule_kind: BackupScheduleKind::Weekly,
+            interval_value: 1,
+            retention_value: Some(3),
+            retention_unit: BackupRetentionUnit::Months,
+            max_drive_quota_percent: Some(15),
+            last_backup_at: None,
+            last_backup_status: None,
+        }
+    }
+
+    #[test]
+    fn validate_backup_rejects_empty_and_overlapping_destinations() {
+        let mut p1 = SyncPair::new(
+            "Docs".into(),
+            "/tmp/docs".into(),
+            "Docs".into(),
+            SyncMode::Bidirectional,
+            false,
+            vec![],
+        );
+        p1.backup = Some(mk_backup(true, "Backups/Docs"));
+        let existing = vec![p1.clone()];
+
+        // Raíz vacía rechazada si está activo
+        assert!(validate_backup_config(Some(mk_backup(true, "")), None, "Fotos", &existing).is_err());
+        // Solapamiento con su propia carpeta sincronizada rechazado
+        assert!(
+            validate_backup_config(Some(mk_backup(true, "Fotos/Copias")), None, "Fotos", &existing)
+                .is_err()
+        );
+        // Solapamiento con carpeta sincronizada de otro par rechazado
+        assert!(
+            validate_backup_config(Some(mk_backup(true, "Docs/Sub")), None, "Fotos", &existing)
+                .is_err()
+        );
+        // Solapamiento con carpeta backup de otro par rechazado
+        assert!(validate_backup_config(
+            Some(mk_backup(true, "Backups/Docs")),
+            None,
+            "Fotos",
+            &existing
+        )
+        .is_err());
+        // Destino independiente aceptado y sanitizado
+        let ok = validate_backup_config(
+            Some(mk_backup(true, "/Backups/Fotos/")),
+            None,
+            "Fotos",
+            &existing,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.remote_path, "Backups/Fotos");
+        // Editar el propio par sin colisionar consigo mismo aceptado
+        assert!(validate_backup_config(
+            Some(mk_backup(true, "Backups/Docs")),
+            Some(&p1.id),
+            "Docs",
+            &existing
+        )
+        .is_ok());
+        // Desactivado siempre permitido
+        assert!(validate_backup_config(Some(mk_backup(false, "")), None, "Fotos", &existing).is_ok());
+    }
 }

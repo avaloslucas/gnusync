@@ -15,15 +15,15 @@
 
 ---
 
-# GNUSync (v0.2.0)
+# GNUSync (v0.2.1)
 
 **Real-time, iCloud-style Google Drive sync for Linux.** Distributed as a single self-contained `.AppImage`, fully bilingual (**English & Spanish**), with zero middleman servers and zero telemetry.
 
-## ✨ What's New in v0.2.0
+## ✨ What's New in v0.2.1
 
-- **Hardened Rust sync engine & security audit:** immediate prioritized cancellation (`biased` in `tokio::select!`) in `engine.rs`, path-traversal protection for release asset downloads in `updater.rs`, and full concurrency/safety hardening across `safety.rs`, `watcher.rs`, `drive_poller.rs`, `auth.rs`, `remote.rs`, `tray.rs`, and `instance.rs`.
-- **Faster, cleaner UI:** safer timer/date handling, reduced re-renders, dead-code removal, and stability improvements across all views and modals.
-- **Incremental `.AppImage` builds:** reuses `GNUSync.AppDir` with `--fast` (`zstd` level 3) and `--full` modes in `scripts/build-appimage.sh`.
+- **Scheduled Google Drive backups (optional per folder):** new `sync/backup.rs` engine, `BackupConfigSection.tsx`, and built-in `DriveFolderPicker.tsx` to store independent dated snapshots in a separate Google Drive folder.
+- **Flexible scheduling & 1-click manual runs:** **weekly** or **monthly** cadence (every *N* weeks/months), **Back up now** action, live backup badges on folder cards, and a dedicated **Backups** filter in the Activity view.
+- **Safe automatic retention:** optional cleanup by **age** (days/weeks/months) or **max % of Drive quota** — only moves GNUSync dated snapshots to Google Drive Trash and **always keeps at least the newest backup**. Full **English & Spanish** UI support.
 
 ## Why GNUSync?
 
@@ -34,11 +34,11 @@
 
 ## Quick Start (Linux)
 
-1. Download `GNUSync_0.2.0_amd64.AppImage` from **[Latest Release (v0.2.0)](https://github.com/avaloslucas/gnusync/releases/latest)**.
+1. Download `GNUSync_0.2.1_amd64.AppImage` from **[Latest Release (v0.2.1)](https://github.com/avaloslucas/gnusync/releases/latest)**.
 2. Make it executable and launch it:
    ```bash
-   chmod +x GNUSync_0.2.0_amd64.AppImage
-   ./GNUSync_0.2.0_amd64.AppImage
+   chmod +x GNUSync_0.2.1_amd64.AppImage
+   ./GNUSync_0.2.1_amd64.AppImage
    ```
 3. Integrate it into your application menu directly from the app (or via **[appimage-setup](https://github.com/avaloslucas/appimage-setup/blob/main/README.en.md)**) with automatic **SHA-256** verified updates.
 

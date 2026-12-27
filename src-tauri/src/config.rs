@@ -67,6 +67,95 @@ pub struct AccountConfig {
     pub connected_at: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupScheduleKind {
+    Weekly,
+    Monthly,
+}
+
+impl Default for BackupScheduleKind {
+    fn default() -> Self {
+        Self::Weekly
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupRetentionUnit {
+    Days,
+    Weeks,
+    Months,
+}
+
+impl Default for BackupRetentionUnit {
+    fn default() -> Self {
+        Self::Months
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairBackupConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Ruta destino en Google Drive (ej. "Backups/Documentos"). Nunca la raíz cuando está activo.
+    #[serde(default)]
+    pub remote_path: String,
+    #[serde(default)]
+    pub schedule_kind: BackupScheduleKind,
+    /// Frecuencia: semanas (1..=52) si `Weekly`, meses (1..=24) si `Monthly`.
+    #[serde(default = "default_backup_interval")]
+    pub interval_value: u32,
+    /// Borrado automático por antigüedad (opcional): cantidad en `retention_unit`.
+    #[serde(default)]
+    pub retention_value: Option<u32>,
+    #[serde(default)]
+    pub retention_unit: BackupRetentionUnit,
+    /// Borrado automático por cuota (opcional): porcentaje (1..=80) del espacio total de Google Drive.
+    #[serde(default)]
+    pub max_drive_quota_percent: Option<u8>,
+    #[serde(default)]
+    pub last_backup_at: Option<String>,
+    #[serde(default)]
+    pub last_backup_status: Option<String>,
+}
+
+fn default_backup_interval() -> u32 {
+    1
+}
+
+impl PairBackupConfig {
+    /// Normaliza ruta y acota intervalos/retención a rangos seguros.
+    pub fn sanitized(mut self) -> Self {
+        let trimmed = self.remote_path.trim();
+        self.remote_path = if trimmed.starts_with("local://") {
+            trimmed.trim_end_matches('/').to_string()
+        } else {
+            trimmed.trim_matches('/').to_string()
+        };
+        self.interval_value = match self.schedule_kind {
+            BackupScheduleKind::Weekly => self.interval_value.clamp(1, 52),
+            BackupScheduleKind::Monthly => self.interval_value.clamp(1, 24),
+        };
+        self.retention_value = self.retention_value.and_then(|v| {
+            if v == 0 {
+                None
+            } else {
+                let max = match self.retention_unit {
+                    BackupRetentionUnit::Days => 3650,
+                    BackupRetentionUnit::Weeks => 520,
+                    BackupRetentionUnit::Months => 120,
+                };
+                Some(v.clamp(1, max))
+            }
+        });
+        self.max_drive_quota_percent = self
+            .max_drive_quota_percent
+            .and_then(|p| if p == 0 { None } else { Some(p.clamp(1, 80)) });
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncPair {
     pub id: String,
@@ -92,6 +181,9 @@ pub struct SyncPair {
     pub skipped_gdocs_count: u64,
     #[serde(default)]
     pub skipped_excluded_count: u64,
+    /// Copia de seguridad programada opcional en otra ubicación de Google Drive
+    #[serde(default)]
+    pub backup: Option<PairBackupConfig>,
 }
 
 impl SyncPair {
@@ -120,6 +212,7 @@ impl SyncPair {
             initialized: false,
             skipped_gdocs_count: 0,
             skipped_excluded_count: 0,
+            backup: None,
         }
     }
 }

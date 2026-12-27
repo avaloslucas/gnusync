@@ -9,11 +9,18 @@ import {
   Shield,
   X,
 } from "lucide-react";
-import { getSyncModeOptions, type SyncMode, type SyncPair } from "../types/gnusync";
+import {
+  getSyncModeOptions,
+  type PairBackupConfig,
+  type SyncMode,
+  type SyncPair,
+} from "../types/gnusync";
 import { useI18n } from "../i18n";
+import { BackupConfigSection, defaultBackupConfig } from "./BackupConfigSection";
 
 interface EditFolderModalProps {
   pair: SyncPair;
+  driveQuotaTotal?: number | null;
   onClose: () => void;
   onSaved: () => void;
   showToast: (kind: "info" | "success" | "warn" | "error", text: string) => void;
@@ -21,6 +28,7 @@ interface EditFolderModalProps {
 
 export function EditFolderModal({
   pair,
+  driveQuotaTotal,
   onClose,
   onSaved,
   showToast,
@@ -31,10 +39,17 @@ export function EditFolderModal({
   const [mode, setMode] = useState<SyncMode>(pair.mode);
   const [protectDeletes, setProtectDeletes] = useState<boolean>(pair.protect_deletes);
   const [excludesText, setExcludesText] = useState<string>(pair.excludes.join("\n"));
+  const [backup, setBackup] = useState<PairBackupConfig>(() =>
+    pair.backup ? { ...pair.backup } : defaultBackupConfig(pair.name)
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSave = useCallback(async () => {
+    if (backup.enabled && !backup.remote_path.trim()) {
+      setError(t("backup.dest_required_hint"));
+      return;
+    }
     setSaving(true);
     setError(null);
     const trimmedName = name.trim() || pair.name;
@@ -43,12 +58,15 @@ export function EditFolderModal({
         .split("\n")
         .map((s) => s.trim())
         .filter(Boolean);
+      const backupPayload: PairBackupConfig | null =
+        backup.enabled || pair.backup ? backup : null;
       await invoke("update_sync_pair", {
         pairId: pair.id,
         name: trimmedName,
         mode,
         protectDeletes,
         excludes,
+        backup: backupPayload,
       });
       showToast("success", t("edit_folder.updated_toast", { name: trimmedName }));
       onSaved();
@@ -58,7 +76,20 @@ export function EditFolderModal({
     } finally {
       setSaving(false);
     }
-  }, [excludesText, mode, name, onClose, onSaved, pair.id, pair.name, protectDeletes, showToast, t]);
+  }, [
+    backup,
+    excludesText,
+    mode,
+    name,
+    onClose,
+    onSaved,
+    pair.backup,
+    pair.id,
+    pair.name,
+    protectDeletes,
+    showToast,
+    t,
+  ]);
 
   const handleSaveRef = useRef(handleSave);
   handleSaveRef.current = handleSave;
@@ -177,6 +208,12 @@ export function EditFolderModal({
             {t("edit_folder.restart_hint")}
           </p>
         </div>
+
+        <BackupConfigSection
+          value={backup}
+          onChange={setBackup}
+          driveQuotaTotal={driveQuotaTotal}
+        />
 
         {error && (
           <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3 py-2 text-xs text-red-600 dark:text-red-300 select-text">

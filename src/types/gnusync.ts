@@ -36,6 +36,22 @@ export interface AccountConfig {
   connected_at: string;
 }
 
+export type BackupScheduleKind = "weekly" | "monthly";
+
+export type BackupRetentionUnit = "days" | "weeks" | "months";
+
+export interface PairBackupConfig {
+  enabled: boolean;
+  remote_path: string;
+  schedule_kind: BackupScheduleKind;
+  interval_value: number;
+  retention_value: number | null;
+  retention_unit: BackupRetentionUnit;
+  max_drive_quota_percent: number | null;
+  last_backup_at: string | null;
+  last_backup_status: string | null;
+}
+
 export interface SyncPair {
   id: string;
   name: string;
@@ -53,6 +69,7 @@ export interface SyncPair {
   initialized: boolean;
   skipped_gdocs_count: number;
   skipped_excluded_count: number;
+  backup?: PairBackupConfig | null;
 }
 
 export interface GlobalSettings {
@@ -172,6 +189,7 @@ export interface PairRuntimeState {
   pending_approval: PendingSafetyApproval | null;
   watched_dirs: number;
   watcher_warning: string | null;
+  backup_running?: boolean;
 }
 
 interface SystemContextState {
@@ -234,6 +252,8 @@ interface PairSyncMeta {
   last_sync_at: string | null;
   skipped_gdocs_count: number;
   skipped_excluded_count: number;
+  last_backup_at?: string | null;
+  last_backup_status?: string | null;
 }
 
 export interface ExcludedItemInfo {
