@@ -50,11 +50,18 @@ pub fn resolve_rclone_binary() -> Result<PathBuf, RcloneError> {
         }
     }
 
-    // Ruta de desarrollo relativa a CARGO_MANIFEST_DIR o directorio actual
-    let dev_candidates = [
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    // Ruta de desarrollo relativa a CARGO_MANIFEST_DIR (solo debug/test para no embeber rutas locales en release)
+    #[cfg(any(debug_assertions, test))]
+    {
+        let manifest_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("binaries")
-            .join("rclone-x86_64-unknown-linux-gnu"),
+            .join("rclone-x86_64-unknown-linux-gnu");
+        if manifest_candidate.is_file() {
+            return Ok(manifest_candidate);
+        }
+    }
+
+    let dev_candidates = [
         PathBuf::from("src-tauri/binaries/rclone-x86_64-unknown-linux-gnu"),
         PathBuf::from("binaries/rclone-x86_64-unknown-linux-gnu"),
     ];

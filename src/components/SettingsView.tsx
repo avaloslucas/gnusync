@@ -475,8 +475,8 @@ export function SettingsView({
                   })}
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-800 dark:text-amber-300 font-medium">
-                  {t("settings.shared_key_limited")}
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/[0.06] dark:bg-white/[0.09] text-black/70 dark:text-white/75 font-medium">
+                  {t("settings.standard_oauth_label")}
                 </span>
               )}
               <span className="inline-flex items-center gap-1 text-black/60 dark:text-white/60">

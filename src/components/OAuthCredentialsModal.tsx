@@ -93,6 +93,13 @@ export function OAuthCredentialsModal({
     }
   };
 
+  const setErrorIfNotCancelled = (e: unknown) => {
+    const msg = String(e);
+    if (!msg.toLowerCase().includes("cancelad") && !msg.toLowerCase().includes("cancel")) {
+      setError(msg);
+    }
+  };
+
   const handleSave = async () => {
     setBusyMode("save");
     setError(null);
@@ -107,7 +114,7 @@ export function OAuthCredentialsModal({
       onSuccess();
       onClose();
     } catch (e) {
-      setError(String(e));
+      setErrorIfNotCancelled(e);
     } finally {
       setBusyMode(null);
     }
@@ -122,7 +129,7 @@ export function OAuthCredentialsModal({
       onSuccess();
       onClose();
     } catch (e) {
-      setError(String(e));
+      setErrorIfNotCancelled(e);
     } finally {
       setBusyMode(null);
     }
@@ -142,9 +149,17 @@ export function OAuthCredentialsModal({
       onSuccess();
       onClose();
     } catch (e) {
-      setError(String(e));
+      setErrorIfNotCancelled(e);
     } finally {
       setBusyMode(null);
+    }
+  };
+
+  const handleCancelActiveLogin = async () => {
+    try {
+      await invoke("cancel_oauth_login");
+    } catch {
+      // noop
     }
   };
 
@@ -326,7 +341,11 @@ export function OAuthCredentialsModal({
             )}
           </div>
           <div className="flex items-center gap-2">
-            <button type="button" disabled={busy} onClick={onClose} className="icloud-btn-secondary">
+            <button
+              type="button"
+              onClick={busy ? handleCancelActiveLogin : onClose}
+              className="icloud-btn-secondary"
+            >
               {t("common.cancel")}
             </button>
             <button

@@ -741,12 +741,15 @@ pub fn resolve_appimage_setup_bin() -> Option<PathBuf> {
         }
     }
 
-    let dev_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("scripts")
-        .join("appimage-setup");
-    if dev_script.is_file() {
-        return Some(dev_script);
+    #[cfg(any(debug_assertions, test))]
+    {
+        let dev_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("scripts")
+            .join("appimage-setup");
+        if dev_script.is_file() {
+            return Some(dev_script);
+        }
     }
 
     None

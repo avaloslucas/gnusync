@@ -369,7 +369,7 @@ export default function App() {
     );
   }
 
-  const { secrets_info, integration, existing_rclone_remotes, gcloud } = bootstrap;
+  const { secrets_info, integration, existing_rclone_remotes } = bootstrap;
 
   const showTopUpdateBanner = Boolean(updateInfo?.update_available && !updateBannerDismissed);
 
@@ -389,7 +389,6 @@ export default function App() {
           <Suspense fallback={<ViewFallback />}>
             <OnboardingView
               existingRemotes={existing_rclone_remotes}
-              gcloud={gcloud}
               secretsInfo={secrets_info}
               detectedJson={detectedOAuthJson}
               onClearDetectedJson={clearDetectedOAuthJson}
@@ -433,7 +432,6 @@ export default function App() {
         onPauseGlobal={handlePauseGlobal}
         onResumeGlobal={handleResumeGlobal}
         onSyncAll={handleSyncAll}
-        onOpenOAuthUpgrade={handleOpenOAuthModal}
         onStatusClick={handleStatusClick}
       />
 

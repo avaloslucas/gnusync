@@ -46,16 +46,41 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 pub struct AppState {
     pub coordinator: Arc<SyncCoordinator>,
     pub instance_lock: Mutex<Option<InstanceLock>>,
     pub downloads_watcher: Mutex<Option<DownloadsOAuthWatcher>>,
+    pub oauth_cancel: Mutex<Option<watch::Sender<bool>>>,
     pub tray_supported: Arc<AtomicBool>,
     pub snapshot_dirty: Arc<AtomicBool>,
     pub last_update_info: Mutex<Option<(std::time::Instant, UpdateInfo)>>,
+}
+
+fn focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn begin_oauth_cancel_channel(state: &AppState) -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    if let Ok(mut guard) = state.oauth_cancel.lock() {
+        if let Some(prev) = guard.replace(tx) {
+            let _ = prev.send(true);
+        }
+    }
+    rx
+}
+
+fn clear_oauth_cancel_channel(state: &AppState) {
+    if let Ok(mut guard) = state.oauth_cancel.lock() {
+        *guard = None;
+    }
 }
 
 struct TauriUiSink {
@@ -118,7 +143,6 @@ struct BootstrapPayload {
     secrets_info: SecretBackendInfo,
     integration: AppImageIntegrationStatus,
     existing_rclone_remotes: Vec<ExistingRcloneRemote>,
-    gcloud: GcloudStatus,
 }
 
 #[tauri::command]
@@ -127,20 +151,12 @@ async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, S
     let snapshot = state.coordinator.snapshot().await;
     let secrets_info = state.coordinator.secrets.info();
     let integration = get_integration_status(config.settings.autostart);
-    // Solo detectar remotes previos y gcloud durante Onboarding (evita lanzar Python gcloud en cada refresh)
-    let (existing_rclone_remotes, gcloud) = if config.account.is_none() {
-        (
-            detect_existing_rclone_drive_remotes(),
-            detect_gcloud_status().await,
-        )
+    // Solo detectar remotes previos en Onboarding; gcloud se consulta de forma diferida
+    // únicamente si el usuario despliega "Opciones avanzadas" (ahorra spawnear Python al arrancar).
+    let existing_rclone_remotes = if config.account.is_none() {
+        detect_existing_rclone_drive_remotes()
     } else {
-        (
-            Vec::new(),
-            GcloudStatus {
-                installed: false,
-                authenticated_account: None,
-            },
-        )
+        Vec::new()
     };
 
     Ok(BootstrapPayload {
@@ -149,7 +165,6 @@ async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, S
         secrets_info,
         integration,
         existing_rclone_remotes,
-        gcloud,
     })
 }
 
@@ -219,12 +234,28 @@ async fn stop_downloads_oauth_watcher(state: State<'_, AppState>) -> Result<(), 
 }
 
 #[tauri::command]
+async fn get_gcloud_status() -> Result<GcloudStatus, String> {
+    Ok(detect_gcloud_status().await)
+}
+
+#[tauri::command]
 async fn setup_gcloud_project() -> Result<String, String> {
     setup_gcloud_project_and_drive_api().await
 }
 
 #[tauri::command]
+async fn cancel_oauth_login(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut guard) = state.oauth_cancel.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(true);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn connect_google_drive(
+    app: AppHandle,
     state: State<'_, AppState>,
     client_id: Option<String>,
     client_secret: Option<String>,
@@ -247,7 +278,7 @@ async fn connect_google_drive(
         }
         (None, None) => false,
         _ => {
-            return Err("Debés ingresar tanto Client ID como Client Secret (o dejar ambos vacíos para clave compartida).".into());
+            return Err("Debés ingresar tanto Client ID como Client Secret (o dejar ambos vacíos para iniciar sesión en 1 clic).".into());
         }
     };
 
@@ -268,15 +299,23 @@ async fn connect_google_drive(
         );
     }
 
-    run_browser_oauth_flow(
+    let cancel_rx = begin_oauth_cancel_channel(&state);
+    let app_for_url = app.clone();
+    let oauth_res = run_browser_oauth_flow(
         &state.coordinator.paths,
         &state.coordinator.secrets,
         cid_clean,
         csec_clean,
+        cancel_rx,
+        move |url| {
+            let _ = app_for_url.emit("gnusync:oauth-auth-url", url);
+        },
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await;
+    clear_oauth_cancel_channel(&state);
+    oauth_res.map_err(|e| e.to_string())?;
 
+    focus_main_window(&app);
     state.coordinator.token_coord.invalidate_cache();
 
     // Eliminación segura por defecto del client_secret_*.json descargado en ~/Descargas
@@ -339,7 +378,10 @@ async fn connect_google_drive(
 /// Reconecta en 1 clic la sesión expirada reutilizando automáticamente `client_id` y
 /// `client_secret` ya almacenados en `rclone.conf` (o clave compartida si no tenía propios).
 #[tauri::command]
-async fn reconnect_existing_oauth(state: State<'_, AppState>) -> Result<AccountConfig, String> {
+async fn reconnect_existing_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AccountConfig, String> {
     let was_keyring_backed = state
         .coordinator
         .config
@@ -364,11 +406,12 @@ async fn reconnect_existing_oauth(state: State<'_, AppState>) -> Result<AccountC
         Some((id, sec)) => (Some(id), Some(sec)),
         None => (None, None),
     };
-    connect_google_drive(state, cid, csec, None, false).await
+    connect_google_drive(app, state, cid, csec, None, false).await
 }
 
 #[tauri::command]
 async fn import_existing_rclone_remote(
+    app: AppHandle,
     state: State<'_, AppState>,
     remote_name: String,
 ) -> Result<AccountConfig, String> {
@@ -402,14 +445,22 @@ async fn import_existing_rclone_remote(
         .await
         .map_err(|e| e.to_string())?;
     } else {
-        run_browser_oauth_flow(
+        let cancel_rx = begin_oauth_cancel_channel(&state);
+        let app_for_url = app.clone();
+        let oauth_res = run_browser_oauth_flow(
             &state.coordinator.paths,
             &state.coordinator.secrets,
             cid.as_deref(),
             csec.as_deref(),
+            cancel_rx,
+            move |url| {
+                let _ = app_for_url.emit("gnusync:oauth-auth-url", url);
+            },
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+        clear_oauth_cancel_channel(&state);
+        oauth_res.map_err(|e| e.to_string())?;
+        focus_main_window(&app);
     }
 
     state.coordinator.token_coord.invalidate_cache();
@@ -1353,6 +1404,7 @@ pub fn run() {
                 coordinator: coordinator.clone(),
                 instance_lock: Mutex::new(Some(instance_lock)),
                 downloads_watcher: Mutex::new(None),
+                oauth_cancel: Mutex::new(None),
                 tray_supported: tray_supported.clone(),
                 snapshot_dirty: snapshot_dirty.clone(),
                 last_update_info: Mutex::new(None),
@@ -1498,7 +1550,9 @@ pub fn run() {
             parse_oauth_json_file,
             start_downloads_oauth_watcher,
             stop_downloads_oauth_watcher,
+            get_gcloud_status,
             setup_gcloud_project,
+            cancel_oauth_login,
             connect_google_drive,
             reconnect_existing_oauth,
             import_existing_rclone_remote,

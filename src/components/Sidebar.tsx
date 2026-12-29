@@ -42,7 +42,6 @@ interface SidebarProps {
   onPauseGlobal: (dur: PauseDurationOption) => void;
   onResumeGlobal: () => void;
   onSyncAll: () => void;
-  onOpenOAuthUpgrade: () => void;
   onStatusClick: () => void;
 }
 
@@ -60,7 +59,6 @@ export const Sidebar = memo(function Sidebar({
   onPauseGlobal,
   onResumeGlobal,
   onSyncAll,
-  onOpenOAuthUpgrade,
   onStatusClick,
 }: SidebarProps) {
   const { lang, t } = useI18n();
@@ -183,22 +181,12 @@ export const Sidebar = memo(function Sidebar({
             </div>
           </div>
 
-          {/* Badge API Propia vs Compartida */}
-          {account.using_custom_oauth ? (
+          {/* Mostrar badge solo cuando el usuario configuró API Propia */}
+          {account.using_custom_oauth && (
             <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[0.6875rem] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 max-w-full">
               <Zap className="w-3 h-3 shrink-0" />
               <span className="truncate">{t("sidebar.own_api_badge")}</span>
             </div>
-          ) : (
-            <button
-              type="button"
-              onClick={onOpenOAuthUpgrade}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[0.6875rem] font-medium bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25 hover:bg-amber-500/20 transition cursor-pointer max-w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
-              title={t("sidebar.shared_key_tooltip")}
-            >
-              <AlertTriangle className="w-3 h-3 shrink-0" />
-              <span className="truncate">{t("sidebar.shared_key_badge")}</span>
-            </button>
           )}
         </div>
 

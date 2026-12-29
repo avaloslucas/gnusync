@@ -42,6 +42,11 @@ APPDIR="$APPDIR_BASE/GNUSync.AppDir"
 echo "[build-appimage] 1/4 Asegurando sidecar de rclone..."
 bash "$SCRIPT_DIR/fetch-rclone.sh"
 
+# Remapear rutas locales del compilador ($HOME, cargo registry, repo) para que el binario
+# release no exponga el nombre de usuario ni rutas privadas de la máquina de compilación.
+REMAP_FLAGS="--remap-path-prefix=${HOME}/.cargo/registry/src=/cargo-registry --remap-path-prefix=${HOME}/.cargo=/cargo --remap-path-prefix=${ROOT_DIR}=/src --remap-path-prefix=${HOME}=/home/user"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold ${REMAP_FLAGS}"
+
 if [[ "$FULL_BUNDLE" == false && -d "$APPDIR/usr/lib" && -x "$APPDIR/AppRun" ]]; then
   echo "[build-appimage] 2/4 Compilando frontend + backend Tauri v2 (modo rápido, reutilizando AppDir)..."
   npm run tauri build -- --no-bundle

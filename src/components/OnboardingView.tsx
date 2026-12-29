@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   CheckCircle2,
   Cloud,
+  Copy,
   ExternalLink,
   FileJson,
   Globe,
@@ -14,6 +16,7 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  X,
   Zap,
 } from "lucide-react";
 import type {
@@ -27,7 +30,6 @@ import { useI18n } from "../i18n";
 
 interface OnboardingViewProps {
   existingRemotes: ExistingRcloneRemote[];
-  gcloud: GcloudStatus;
   secretsInfo: SecretBackendInfo;
   detectedJson: OAuthClientCredentials | null;
   onClearDetectedJson: () => void;
@@ -38,7 +40,6 @@ interface OnboardingViewProps {
 
 export function OnboardingView({
   existingRemotes,
-  gcloud,
   secretsInfo,
   detectedJson,
   onClearDetectedJson,
@@ -47,17 +48,22 @@ export function OnboardingView({
   showToast,
 }: OnboardingViewProps) {
   const { lang, t } = useI18n();
+  const [gcloud, setGcloud] = useState<GcloudStatus | null>(null);
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [sourceJsonPath, setSourceJsonPath] = useState<string | null>(null);
   const [secureDeleteJson, setSecureDeleteJson] = useState(true);
   const [watchingDownloads, setWatchingDownloads] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const [gcloudBusy, setGcloudBusy] = useState(false);
   const [createdProject, setCreatedProject] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const busy = busyAction !== null;
+  const waitingBrowser = busyAction === "connect-shared" || busyAction === "connect-custom";
 
   const safeOpenUrl = (url: string) => {
     openUrl(url).catch((e) =>
@@ -65,7 +71,19 @@ export function OnboardingView({
     );
   };
 
-  // Activar vigilancia automática de ~/Descargas mientras el asistente está abierto
+  // Escuchar la URL de autorización emitida por el backend para ofrecer "Copiar enlace"
+  useEffect(() => {
+    const unlisten = listen<string>("gnusync:oauth-auth-url", (ev) => {
+      if (typeof ev.payload === "string" && ev.payload.trim()) {
+        setAuthUrl(ev.payload.trim());
+      }
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  // Activar vigilancia de ~/Descargas y detectar gcloud en segundo plano sin bloquear el arranque
   useEffect(() => {
     let cancelled = false;
     invoke<boolean>("start_downloads_oauth_watcher")
@@ -79,9 +97,19 @@ export function OnboardingView({
       .catch(() => {
         if (!cancelled) setWatchingDownloads(false);
       });
+
+    invoke<GcloudStatus>("get_gcloud_status")
+      .then((status) => {
+        if (!cancelled) setGcloud(status);
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
       invoke("stop_downloads_oauth_watcher").catch(() => {});
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
     };
   }, []);
 
@@ -129,22 +157,51 @@ export function OnboardingView({
     }
   };
 
-  const handleConnect = async (useShared: boolean) => {
-    setBusyAction(useShared ? "connect-shared" : "connect-custom");
+  const handleConnect = async (useSharedFallback: boolean) => {
+    setBusyAction(useSharedFallback ? "connect-shared" : "connect-custom");
+    setAuthUrl(null);
+    setCopiedLink(false);
     setErrorMsg(null);
     try {
       await invoke("connect_google_drive", {
-        clientId: useShared ? null : clientId.trim(),
-        clientSecret: useShared ? null : clientSecret.trim(),
-        sourceJsonPath: useShared ? null : sourceJsonPath,
-        secureDeleteSourceJson: !useShared && secureDeleteJson,
+        clientId: useSharedFallback ? null : clientId.trim(),
+        clientSecret: useSharedFallback ? null : clientSecret.trim(),
+        sourceJsonPath: useSharedFallback ? null : sourceJsonPath,
+        secureDeleteSourceJson: !useSharedFallback && secureDeleteJson,
       });
       showToast("success", t("onboarding.connected_toast"));
       onConnected();
     } catch (e) {
-      setErrorMsg(String(e));
+      const msg = String(e);
+      if (!msg.toLowerCase().includes("cancelad") && !msg.toLowerCase().includes("cancel")) {
+        setErrorMsg(msg);
+      }
     } finally {
       setBusyAction(null);
+      setAuthUrl(null);
+    }
+  };
+
+  const handleCancelLogin = async () => {
+    try {
+      await invoke("cancel_oauth_login");
+    } catch {
+      // noop
+    }
+  };
+
+  const handleCopyAuthUrl = async () => {
+    if (!authUrl) return;
+    try {
+      await navigator.clipboard.writeText(authUrl);
+      setCopiedLink(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedLink(false);
+        copyTimerRef.current = null;
+      }, 2500);
+    } catch {
+      safeOpenUrl(authUrl);
     }
   };
 
@@ -198,7 +255,7 @@ export function OnboardingView({
           </div>
         </div>
 
-        {/* Encabezado estilo Apple */}
+        {/* Encabezado limpio */}
         <div className="text-center space-y-2.5">
           <div className="w-16 h-16 mx-auto rounded-[20px] bg-gradient-to-b from-[#45ABFF] via-[#147AFA] to-[#0A4FD9] flex items-center justify-center shadow-lg shadow-blue-500/25">
             <Cloud className="w-9 h-9 text-white" strokeWidth={2} />
@@ -213,20 +270,16 @@ export function OnboardingView({
 
         {/* Atajo #1: Importar remote existente de ~/.config/rclone/rclone.conf */}
         {existingRemotes.length > 0 && (
-          <div className="icloud-card p-4 border-emerald-500/30 bg-emerald-500/[0.06]">
-            <div className="flex items-start justify-between gap-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2 text-sm font-semibold text-emerald-700 dark:text-emerald-300">
-                  <Sparkles className="w-4 h-4" />
-                  {t("onboarding.existing_title")}
-                </div>
-                <p className="text-xs text-black/60 dark:text-white/65">
-                  {t("onboarding.existing_desc")}{" "}
-                  <code className="text-[0.6875rem]">~/.config/rclone/rclone.conf</code>.
-                </p>
-              </div>
+          <div className="icloud-card p-4 border-emerald-500/30 bg-emerald-500/[0.06] space-y-2.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-emerald-700 dark:text-emerald-300">
+              <Sparkles className="w-4 h-4 shrink-0" />
+              {t("onboarding.existing_title")}
             </div>
-            <div className="mt-3 flex flex-wrap gap-2">
+            <p className="text-xs text-black/60 dark:text-white/65">
+              {t("onboarding.existing_desc")}{" "}
+              <code className="text-[0.6875rem]">~/.config/rclone/rclone.conf</code>.
+            </p>
+            <div className="flex flex-wrap gap-2">
               {existingRemotes.map((rem) => (
                 <button
                   type="button"
@@ -241,14 +294,14 @@ export function OnboardingView({
                     <Zap className="w-3.5 h-3.5" />
                   )}
                   {t("onboarding.import_btn", { name: rem.name })}{" "}
-                  {rem.has_custom_oauth ? t("onboarding.own_api_tag") : t("onboarding.shared_key_tag")}
+                  {rem.has_custom_oauth ? t("onboarding.own_api_tag") : ""}
                 </button>
               ))}
             </div>
           </div>
         )}
 
-        {/* Asistente guiado OAuth Propio (3 clics + autodetección en ~/Descargas) */}
+        {/* Asistente guiado OAuth Propio (3 pasos, gratis, velocidad máxima, sin error 403 compartido) */}
         <div className="icloud-card p-6 space-y-5">
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -271,7 +324,6 @@ export function OnboardingView({
             )}
           </div>
 
-          {/* 3 pasos compactos */}
           <div className="space-y-3">
             {/* Paso 1 */}
             <div className="rounded-xl bg-black/[0.03] dark:bg-white/[0.04] p-3.5 flex flex-wrap items-center justify-between gap-3">
@@ -287,13 +339,15 @@ export function OnboardingView({
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {gcloud.authenticated_account && (
+                {gcloud?.authenticated_account && (
                   <button
                     type="button"
                     disabled={gcloudBusy}
                     onClick={handleGcloudSetup}
                     className="icloud-btn-secondary text-xs py-1.5"
-                    title={t("onboarding.step1_gcloud_title", { account: gcloud.authenticated_account })}
+                    title={t("onboarding.step1_gcloud_title", {
+                      account: gcloud.authenticated_account,
+                    })}
                   >
                     {gcloudBusy ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -320,27 +374,23 @@ export function OnboardingView({
 
             {/* Paso 2 */}
             <div className="rounded-xl bg-black/[0.03] dark:bg-white/[0.04] p-3.5 space-y-2.5">
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-start gap-3">
-                  <span className="w-6 h-6 rounded-full bg-[#007AFF]/15 text-[#007AFF] text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5">
-                    2
-                  </span>
-                  <div className="text-xs space-y-1">
-                    <p className="font-medium text-sm">
-                      {t("onboarding.step2_title")}
-                    </p>
-                    <p className="text-black/55 dark:text-white/55">
-                      {t("onboarding.step2_desc_1")} <strong>Audience</strong>{" "}
-                      {t("onboarding.step2_desc_ext")}{" "}
-                      <strong>{t("onboarding.step2_desc_pub")}</strong>{" "}
-                      {t("onboarding.step2_desc_2")}{" "}
-                      <strong>{t("onboarding.step2_desc_7d")}</strong>{" "}
-                      {t("onboarding.step2_desc_3")}{" "}
-                      <strong>{t("onboarding.step2_desc_desktop")}</strong>{" "}
-                      {t("onboarding.step2_desc_4")}{" "}
-                      <strong>{t("onboarding.step2_desc_dl")}</strong>.
-                    </p>
-                  </div>
+              <div className="flex items-start gap-3 text-xs">
+                <span className="w-6 h-6 rounded-full bg-[#007AFF]/15 text-[#007AFF] text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5">
+                  2
+                </span>
+                <div className="space-y-1">
+                  <p className="font-medium text-sm">{t("onboarding.step2_title")}</p>
+                  <p className="text-black/55 dark:text-white/55">
+                    {t("onboarding.step2_desc_1")} <strong>Audience</strong>{" "}
+                    {t("onboarding.step2_desc_ext")}{" "}
+                    <strong>{t("onboarding.step2_desc_pub")}</strong>{" "}
+                    {t("onboarding.step2_desc_2")}{" "}
+                    <strong>{t("onboarding.step2_desc_7d")}</strong>{" "}
+                    {t("onboarding.step2_desc_3")}{" "}
+                    <strong>{t("onboarding.step2_desc_desktop")}</strong>{" "}
+                    {t("onboarding.step2_desc_4")}{" "}
+                    <strong>{t("onboarding.step2_desc_dl")}</strong>.
+                  </p>
                 </div>
               </div>
               <div className="flex flex-wrap gap-2 pl-9">
@@ -366,11 +416,11 @@ export function OnboardingView({
             {/* Paso 3 */}
             <div className="rounded-xl bg-black/[0.03] dark:bg-white/[0.04] p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-start gap-3 min-w-0 flex-1">
+                <div className="flex items-start gap-3 min-w-0 flex-1 text-xs">
                   <span className="w-6 h-6 rounded-full bg-[#007AFF]/15 text-[#007AFF] text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5">
                     3
                   </span>
-                  <div className="text-xs">
+                  <div>
                     <p className="font-medium text-sm">
                       {t("onboarding.step3_title_prefix")}{" "}
                       <code className="text-xs">client_secret_*.json</code>
@@ -420,7 +470,9 @@ export function OnboardingView({
                 <div className="pl-9 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-700 dark:text-emerald-300">
                   <span className="flex items-center gap-1.5 truncate">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    {t("onboarding.loaded_from", { file: sourceJsonPath.split("/").pop() ?? "" })}
+                    {t("onboarding.loaded_from", {
+                      file: sourceJsonPath.split("/").pop() ?? "",
+                    })}
                   </span>
                   <label className="flex items-center gap-1.5 text-black/65 dark:text-white/65 shrink-0 cursor-pointer">
                     <input
@@ -436,6 +488,57 @@ export function OnboardingView({
             </div>
           </div>
 
+          {/* Espera activa del navegador con Cancelar / Abrir de nuevo / Copiar enlace */}
+          {waitingBrowser && (
+            <div className="rounded-xl bg-[#007AFF]/[0.07] border border-[#007AFF]/20 p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#007AFF] shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[#007AFF]">
+                      {t("onboarding.waiting_browser_title")}
+                    </p>
+                    <p className="text-[0.6875rem] text-black/60 dark:text-white/60">
+                      {t("onboarding.waiting_browser_desc")}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCancelLogin}
+                  className="icloud-btn-secondary text-xs py-1 px-2.5 shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  {t("common.cancel")}
+                </button>
+              </div>
+
+              {authUrl && (
+                <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#007AFF]/15">
+                  <span className="text-[0.6875rem] text-black/60 dark:text-white/60">
+                    {t("onboarding.browser_did_not_open")}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => safeOpenUrl(authUrl)}
+                    className="inline-flex items-center gap-1 text-[0.6875rem] font-medium text-[#007AFF] hover:underline cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    {t("onboarding.open_again")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyAuthUrl}
+                    className="inline-flex items-center gap-1 text-[0.6875rem] font-medium text-[#007AFF] hover:underline cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                    {copiedLink ? t("onboarding.link_copied") : t("onboarding.copy_link")}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {errorMsg && (
             <div className="rounded-xl bg-red-500/10 border border-red-500/25 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 select-text break-words">
               {errorMsg}
@@ -448,11 +551,12 @@ export function OnboardingView({
               type="button"
               disabled={busy}
               onClick={() => handleConnect(true)}
-              className="text-xs text-black/55 dark:text-white/55 hover:text-black dark:hover:text-white underline underline-offset-2 cursor-pointer disabled:opacity-50"
+              className="text-xs text-black/55 dark:text-white/55 hover:text-black dark:hover:text-white underline underline-offset-2 cursor-pointer disabled:opacity-50 text-left"
+              title={t("onboarding.shared_fallback_tip")}
             >
               {busyAction === "connect-shared"
                 ? t("onboarding.shared_connecting")
-                : t("onboarding.shared_cta")}
+                : t("onboarding.shared_fallback_cta")}
             </button>
 
             <button

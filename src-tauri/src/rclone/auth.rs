@@ -17,10 +17,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tracing::{info, warn};
 
 pub const REMOTE_NAME: &str = "gdrive";
@@ -508,30 +508,67 @@ async fn persist_drive_fields_secure(
     Ok(())
 }
 
-/// Lanza el flujo interactivo OAuth en el navegador del sistema.
+/// Extrae la URL de autorización OAuth desde una línea emitida por `rclone config reconnect`.
+pub fn extract_rclone_auth_url(line: &str) -> Option<String> {
+    for tok in line.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
+        if cleaned.starts_with("http://127.0.0.1:")
+            || cleaned.starts_with("https://accounts.google.com/")
+        {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+/// Lanza el flujo interactivo OAuth en el navegador del sistema con soporte de cancelación
+/// instantánea (`cancel_rx`) y callback `on_auth_url` para ofrecer enlace copiable en la UI.
 /// - Con credenciales propias (Desktop app): usa flujo nativo RFC 8252 + PKCE sobre un puerto
-///   efímero libre (`127.0.0.1:0`), evitando por completo colisiones en el puerto 53682 y
-///   prompts interactivos de `rclone`.
-/// - Con clave compartida (fallback): usa `rclone config reconnect gdrive:` en `127.0.0.1:53682`.
-pub async fn run_browser_oauth_flow(
+///   efímero libre (`127.0.0.1:0`), evitando por completo colisiones en el puerto 53682.
+/// - Sin credenciales propias (1 clic estilo Insync): usa el cliente OAuth verificado de `rclone`.
+pub async fn run_browser_oauth_flow<F>(
     paths: &AppPaths,
     secrets: &SecretManager,
     client_id: Option<&str>,
     client_secret: Option<&str>,
-) -> Result<(), RcloneError> {
+    cancel_rx: watch::Receiver<bool>,
+    on_auth_url: F,
+) -> Result<(), RcloneError>
+where
+    F: FnMut(String) + Send,
+{
+    if *cancel_rx.borrow() {
+        return Err(RcloneError::Cancelled);
+    }
+
     if let (Some(cid), Some(csec)) = (
         client_id.map(str::trim).filter(|s| !s.is_empty()),
         client_secret.map(str::trim).filter(|s| !s.is_empty()),
     ) {
-        return run_native_loopback_oauth(paths, secrets, cid, csec).await;
+        return run_native_loopback_oauth(paths, secrets, cid, csec, cancel_rx, on_auth_url).await;
     }
 
-    // Fallback con clave pública compartida de rclone (usa puerto fijo 53682).
+    run_rclone_verified_browser_oauth(paths, secrets, cancel_rx, on_auth_url).await
+}
+
+async fn run_rclone_verified_browser_oauth<F>(
+    paths: &AppPaths,
+    secrets: &SecretManager,
+    mut cancel_rx: watch::Receiver<bool>,
+    mut on_auth_url: F,
+) -> Result<(), RcloneError>
+where
+    F: FnMut(String) + Send,
+{
+    if *cancel_rx.borrow() {
+        return Err(RcloneError::Cancelled);
+    }
+
     // Operamos sobre un archivo temporal para NO destruir la sesión existente si el usuario cancela.
     if TcpListener::bind("127.0.0.1:53682").await.is_err() {
         return Err(RcloneError::CommandFailed {
             code: None,
-            message: "El puerto local 127.0.0.1:53682 ya está ocupado por otro proceso (por ejemplo otro rclone). Cerrá ese proceso o usá credenciales propias de Google Cloud (que usan un puerto libre automático y no tienen límite de velocidad).".into(),
+            message: "Otro programa está usando temporalmente el inicio de sesión local (puerto 53682). Cerrá cualquier otro proceso de sincronización y volvé a intentar.".into(),
         });
     }
 
@@ -599,30 +636,83 @@ pub async fn run_browser_oauth_flow(
         let _ = stdin.shutdown().await;
     }
 
-    let wait_res = tokio::time::timeout(
-        std::time::Duration::from_secs(180),
-        child.wait_with_output(),
-    )
-    .await;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<(bool, String)>();
 
-    let output = match wait_res {
-        Ok(res) => res?,
-        Err(_) => {
-            let _ = secure_delete_file(&tmp_conf);
-            return Err(RcloneError::CommandFailed {
-                code: None,
-                message: "Tiempo agotado esperando la autorización en el navegador (3 minutos). Intentá nuevamente.".into(),
-            });
+    if let Some(out) = stdout_pipe {
+        let tx = line_tx.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = tx.send((false, line));
+            }
+        });
+    }
+    if let Some(err) = stderr_pipe {
+        let tx = line_tx.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = tx.send((true, line));
+            }
+        });
+    }
+    drop(line_tx);
+
+    let mut emitted_url = false;
+    let mut stderr_lines: Vec<String> = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+
+    let exit_status = loop {
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = secure_delete_file(&tmp_conf);
+                    return Err(RcloneError::Cancelled);
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = secure_delete_file(&tmp_conf);
+                return Err(RcloneError::CommandFailed {
+                    code: None,
+                    message: "Tiempo agotado esperando la autorización en el navegador (3 minutos). Intentá nuevamente.".into(),
+                });
+            }
+            maybe_line = line_rx.recv() => {
+                match maybe_line {
+                    Some((is_err, line)) => {
+                        if !emitted_url {
+                            if let Some(url) = extract_rclone_auth_url(&line) {
+                                emitted_url = true;
+                                on_auth_url(url);
+                            }
+                        }
+                        if is_err && stderr_lines.len() < 24 {
+                            stderr_lines.push(line);
+                        }
+                    }
+                    None => {
+                        break child.wait().await?;
+                    }
+                }
+            }
         }
     };
 
-    if !output.status.success() {
+    if !exit_status.success() {
         let _ = secure_delete_file(&tmp_conf);
         let to_redact: Vec<&str> = pass_opt.as_deref().into_iter().collect();
-        let msg = sanitize_secrets(&String::from_utf8_lossy(&output.stderr), &to_redact);
+        let raw_err = stderr_lines.join("\n");
+        let msg = sanitize_secrets(&raw_err, &to_redact);
         return Err(RcloneError::CommandFailed {
-            code: output.status.code(),
-            message: format!("Falló la autorización con Google Drive: {msg}"),
+            code: exit_status.code(),
+            message: format!("No se completó el inicio de sesión con Google: {}", msg.trim()),
         });
     }
 
@@ -634,17 +724,26 @@ pub async fn run_browser_oauth_flow(
     fs::rename(&tmp_conf, paths.rclone_conf_path())?;
 
     let _ = read_stored_token(paths, secrets).await?;
-    info!("Autorización OAuth (clave compartida) completada correctamente");
+    info!("Autorización OAuth en navegador completada correctamente");
     Ok(())
 }
 
 /// Flujo OAuth2 + PKCE nativo según RFC 8252 (Loopback IP en puerto efímero libre `127.0.0.1:0`).
-async fn run_native_loopback_oauth(
+async fn run_native_loopback_oauth<F>(
     paths: &AppPaths,
     secrets: &SecretManager,
     client_id: &str,
     client_secret: &str,
-) -> Result<(), RcloneError> {
+    mut cancel_rx: watch::Receiver<bool>,
+    mut on_auth_url: F,
+) -> Result<(), RcloneError>
+where
+    F: FnMut(String) + Send,
+{
+    if *cancel_rx.borrow() {
+        return Err(RcloneError::Cancelled);
+    }
+
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}");
@@ -668,6 +767,8 @@ async fn run_native_loopback_oauth(
         url_encode(&code_challenge),
     );
 
+    on_auth_url(auth_url.clone());
+
     // Abrir navegador del sistema limpiando variables AppImage (evita conflictos de librerías)
     let mut open_cmd = Command::new("xdg-open");
     open_cmd
@@ -680,62 +781,72 @@ async fn run_native_loopback_oauth(
 
     info!("Esperando callback OAuth de Google en {redirect_uri} (máx. 180s)");
 
-    let auth_code = tokio::time::timeout(std::time::Duration::from_secs(180), async {
-        loop {
-            let (mut stream, _) = listener.accept().await?;
-            let mut buf = vec![0u8; 8192];
-            let n = stream.read(&mut buf).await?;
-            // Ignorar pre-conexiones TCP especulativas vacías (habituales en Chromium/Chrome)
-            if n == 0 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+    let auth_code = loop {
+        let (mut stream, _) = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err(RcloneError::Cancelled);
+                }
                 continue;
             }
-            let req_text = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req_text.lines().next().unwrap_or("");
-            let req_target = first_line.split_whitespace().nth(1).unwrap_or("/");
-
-            let req_path = req_target.split('?').next().unwrap_or("/");
-            if req_path != "/" {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                continue;
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(RcloneError::CommandFailed {
+                    code: None,
+                    message: "Tiempo agotado esperando la autorización en el navegador (3 minutos). Intentá nuevamente.".into(),
+                });
             }
+            accepted = listener.accept() => accepted?,
+        };
 
-            match parse_oauth_callback_query(req_target, &expected_state) {
-                Ok(code) => {
-                    let html = "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\"><title>GNUSync conectado</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f5f5f7;color:#1d1d1f}.card{background:#fff;padding:32px 36px;border-radius:18px;box-shadow:0 10px 30px rgba(0,0,0,.08);text-align:center;max-width:420px}h1{font-size:20px;margin:0 0 8px}p{font-size:14px;color:#555;margin:0}</style></head><body><div class=\"card\"><h1>Google Drive conectado a GNUSync</h1><p>Autorización completada correctamente. Ya podés cerrar esta pestaña y volver a GNUSync.</p></div></body></html>";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        html.len(),
-                        html
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                    return Ok::<String, RcloneError>(code);
-                }
-                Err(err_msg) => {
-                    let safe_err = escape_html(&err_msg);
-                    let html = format!("<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\"><title>Error OAuth</title></head><body style=\"font-family:sans-serif;padding:40px;text-align:center\"><h2>Error de autorización</h2><p>{safe_err}</p></body></html>");
-                    let resp = format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        html.len(),
-                        html
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                    return Err(RcloneError::CommandFailed {
-                        code: None,
-                        message: err_msg,
-                    });
-                }
+        let mut buf = vec![0u8; 8192];
+        let n = stream.read(&mut buf).await?;
+        // Ignorar pre-conexiones TCP especulativas vacías (habituales en Chromium/Chrome)
+        if n == 0 {
+            continue;
+        }
+        let req_text = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req_text.lines().next().unwrap_or("");
+        let req_target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+        let req_path = req_target.split('?').next().unwrap_or("/");
+        if req_path != "/" {
+            let _ = stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        }
+
+        match parse_oauth_callback_query(req_target, &expected_state) {
+            Ok(code) => {
+                let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>GNUSync</title><style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f5f5f7;color:#1d1d1f}@media(prefers-color-scheme:dark){body{background:#1c1c1e;color:#f5f5f7}.card{background:#2c2c2e!important;box-shadow:0 12px 36px rgba(0,0,0,.45)!important}p{color:#aeaeb2!important}}.card{background:#fff;padding:32px 36px;border-radius:18px;box-shadow:0 10px 30px rgba(0,0,0,.08);text-align:center;max-width:420px}h1{font-size:20px;margin:0 0 8px}p{font-size:14px;color:#555;margin:0}</style></head><body><div class=\"card\"><h1>Google Drive conectado</h1><p>Ya podés cerrar esta pestaña y volver a GNUSync. / You can close this tab and return to GNUSync.</p></div></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                break code;
+            }
+            Err(err_msg) => {
+                let safe_err = escape_html(&err_msg);
+                let html = format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>GNUSync</title></head><body style=\"font-family:sans-serif;padding:40px;text-align:center\"><h2>No se pudo completar el inicio de sesión</h2><p>{safe_err}</p></body></html>");
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return Err(RcloneError::CommandFailed {
+                    code: None,
+                    message: err_msg,
+                });
             }
         }
-    })
-    .await
-    .map_err(|_| RcloneError::CommandFailed {
-        code: None,
-        message: "Tiempo agotado esperando la autorización en el navegador (3 minutos). Intentá nuevamente.".into(),
-    })??;
+    };
 
     // Intercambiar código por access_token + refresh_token en Google OAuth2
     let resp = shared_http_client()
@@ -1144,5 +1255,31 @@ type = s3
         assert!(parse_oauth_callback_query("/?state=wrong&code=123", "abc123").is_err());
         assert!(parse_oauth_callback_query("/?error=access_denied&state=abc123", "abc123").is_err());
         assert_eq!(url_encode("http://127.0.0.1:41234"), "http%3A%2F%2F127.0.0.1%3A41234");
+    }
+
+    #[test]
+    fn extracts_auth_url_from_rclone_output() {
+        let line = "2026/12/28 NOTICE: If your browser doesn't open automatically go to the following link: http://127.0.0.1:53682/auth?state=xyz123";
+        assert_eq!(
+            extract_rclone_auth_url(line).as_deref(),
+            Some("http://127.0.0.1:53682/auth?state=xyz123")
+        );
+        assert!(extract_rclone_auth_url("Waiting for code...").is_none());
+    }
+
+    #[tokio::test]
+    async fn browser_oauth_cancels_immediately_when_signaled() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        paths.ensure_dirs().unwrap();
+        let secrets = SecretManager::with_in_memory_passphrase(None);
+
+        let (_tx, rx) = watch::channel(true);
+        let res = run_browser_oauth_flow(&paths, &secrets, None, None, rx, |_| {}).await;
+        assert!(matches!(res, Err(RcloneError::Cancelled)));
     }
 }

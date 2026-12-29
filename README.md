@@ -15,14 +15,15 @@
 
 ---
 
-# GNUSync (v0.2.3)
+# GNUSync (v0.2.6)
 
 **Sincronizá tus carpetas de Google Drive en tiempo real en Linux, igual que iCloud o Google Drive de escritorio.** Viene listo en un único archivo `.AppImage`, en **Español e Inglés**, sin depender de servidores intermediarios ni telemetría.
 
-## ✨ Novedades de la última versión (v0.2.3)
+## ✨ Novedades de la última versión (v0.2.6)
 
-- **Comprobación silenciosa de actualizaciones al iniciar (`App.tsx`):** verifica actualizaciones en segundo plano sin mostrar spinners ni alertas si ya estás al día, abriendo el aviso de nueva versión una única vez por versión disponible.
-- **Lanzadores `.desktop` de GNOME y autostart siempre sincronizados al actualizar (`updater.rs`, `instance.rs`, `scripts/appimage-setup`):** nueva rutina `sync_desktop_launchers_for_executable` que garantiza que el menú del sistema y el inicio automático apunten exactamente al nuevo `.AppImage` instalado, limpiando lanzadores duplicados y versiones previas en `~/AppImages/`.
+- **Flujo OAuth de Google Drive renovado y cancelable al instante (`rclone/auth.rs`, `lib.rs`, `OnboardingView.tsx`, `OAuthCredentialsModal.tsx`):** ahora podés cancelar un inicio de sesión en curso desde el asistente o desde el modal de credenciales, ver el estado de espera en el navegador con opciones **"Abrir de nuevo"** y **"Copiar enlace"** en vivo, y enfocar automáticamente la ventana principal al completar la autorización.
+- **Arranque más rápido y configuración simplificada (`lib.rs`, `SettingsView.tsx`, `Sidebar.tsx`):** detección diferida de `gcloud` en segundo plano (evita bloquear el inicio), guía mejorada para credenciales propias de Google Cloud (~60 s) e interfaz más limpia para distinguir la sesión estándar de la API propia.
+- **Compilación release más limpia y privada (`scripts/build-appimage.sh`, `rclone/mod.rs`, `system/instance.rs`):** remapeo de rutas en compilación (`--remap-path-prefix`) y exclusión de rutas `CARGO_MANIFEST_DIR` en binarios release para no incluir rutas locales de compilación dentro del `.AppImage`.
 
 ## ¿Por qué usar GNUSync?
 
@@ -33,11 +34,11 @@
 
 ## Cómo instalarlo en 3 pasos (Linux)
 
-1. Descargá `GNUSync_0.2.3_amd64.AppImage` desde **[Último Release (v0.2.3)](https://github.com/avaloslucas/gnusync/releases/latest)**.
+1. Descargá `GNUSync_0.2.6_amd64.AppImage` desde **[Último Release (v0.2.6)](https://github.com/avaloslucas/gnusync/releases/latest)**.
 2. Dale permiso de ejecución y abrilo:
    ```bash
-   chmod +x GNUSync_0.2.3_amd64.AppImage
-   ./GNUSync_0.2.3_amd64.AppImage
+   chmod +x GNUSync_0.2.6_amd64.AppImage
+   ./GNUSync_0.2.6_amd64.AppImage
    ```
 3. Desde la app (o usando **[appimage-setup](https://github.com/avaloslucas/appimage-setup)**) podés integrarlo al menú de aplicaciones y actualizarlo automáticamente con verificación **SHA-256**.
 

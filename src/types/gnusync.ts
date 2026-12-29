@@ -373,7 +373,6 @@ export interface BootstrapPayload {
   secrets_info: SecretBackendInfo;
   integration: AppImageIntegrationStatus;
   existing_rclone_remotes: ExistingRcloneRemote[];
-  gcloud: GcloudStatus;
 }
 
 export function getSyncModeOptions(lang: AppLanguage = "es"): ReadonlyArray<{
